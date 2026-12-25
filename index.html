@@ -7,7 +7,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Kvish</title>
     <link rel="icon" type="image/webp" id="kv-icon">
-    <meta name="description" content="A non-commercial edition of a bit unorthodox graphic design tool.">
+    <meta name="description" content="A bit unorthodox graphic design tool.">
     <!-- 
         MIT License
 
@@ -302,11 +302,11 @@
     <meta property="og:type" content="website">
     <meta property="og:site_name" content="Kvish">
     <meta property="og:title" content="Kvish">
-    <meta property="og:description" content="A non-commercial edition of a bit unorthodox graphic design tool.">
+    <meta property="og:description" content="A bit unorthodox graphic design tool.">
     <meta property="og:locale" content="en_US">
     <meta name="twitter:card" content="summary">
     <meta name="twitter:title" content="Kvish">
-    <meta name="twitter:description" content="A non-commercial edition of a bit unorthodox graphic design tool.">
+    <meta name="twitter:description" content="A bit unorthodox graphic design tool.">
 
     <!-- Fonts -->
     <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -2268,6 +2268,1325 @@
 
         globalScope.MediterraneanCore = api;
       })(typeof window !== "undefined" ? window : globalThis);
+</script>
+<script>
+/* Evenlab color space (evenlab.js), inlined for the single-file build */
+(function () {
+'use strict';
+// SPDX-License-Identifier: MIT. Copyright (c) 2026 The Evenlab authors
+// Evenlab 0.1: a perceptual color space. ES module, no dependencies.
+//
+// A color goes in as an Evenlab array [L, a, b] or as any CSS color text ('#0af', 'rgb(…)', 'oklch(…)', 'tomato').
+// Colors come out as [L, a, b]; toHex() and toCss() make text. L is 0 for black and 1 for white, and grays have a = b = 0.
+// Functions that return a color also take an array to write into as `out`, so that hot loops need not make new ones.
+//
+// The formula is CIELAB's with two things replaced: X and Z by l and s, which mix in some of the other two channels, and the
+// fixed weights 500 and 200 by a fitted 2 × 2 matrix. Then strong chroma is squeezed, because the eye tells vivid colors apart less well.
+//
+//   [l, y, s] = M_LYS · XYZ               XYZ relative to D65, white Y = 1. The middle channel is Y itself.
+//   f(t) = cbrt(t)  if t > (6/29)³  else  t / (3·(6/29)²) + 4/29          (the CIELAB curve)
+//   L = 1.16·f(y) − 0.16                  exactly CIE L* / 100
+//   a₀ = A00·(f(l) − f(y)) + A01·(f(y) − f(s))
+//   b₀ = A10·(f(l) − f(y)) + A11·(f(y) − f(s))
+//   c = √(a₀² + b₀²)                      the open chroma
+//   (a, b) = (a₀, b₀) · 1.3 / (1 + 1.5·c)
+//
+// Contents: constants · curves · conversions · color text · hue · pixel buffers · gamut · random colors · chart colors ·
+//           shades · blending · CSS · contrast · differences
+
+const VERSION = '0.1';     // 2 to 7 were unpublished drafts. a, b and C are unchanged since draft 7.0, L since 3.0, and the h of [L, C, h] since 6.0
+
+// ---------------------------------------------------------------------------------------- constants
+/** D65 white of sRGB (x = 0.3127, y = 0.3290) as XYZ with Y = 1. */
+const WHITE = [0.3127 / 0.3290, 1, (1 - 0.3127 - 0.3290) / 0.3290];
+
+// Fitted to experiments in which people judged colors
+const ROW_L = [1, 0.3651, -0.1559];       // l is proportional to  X + 0.3651 Y − 0.1559 Z
+const ROW_S = [0.01537, 0.3778, 1];       // s is proportional to  0.01537 X + 0.3778 Y + Z
+/** The matrix that makes a and b (CIELAB's is [[5, 0], [0, 2]]). */
+const A = [[3.935, -0.6056],
+                  [0.2014, 1.881]];
+/** Constants of deltaE(). Close colors: how fast the weight of a lightness step, 1 at middle gray, drops away from there (Lk); stretch along
+ *  a (a); weight of a chroma step (C), its fade with chroma (Ck) and its change with hue (Cs); the same for a hue step (H, Hk, Hs, Hd).
+ *  near: the distance around which close hands over to far. far: the weight of a far step. fk: its growth with chroma.
+ *  power: how much less each further unit counts. */
+const DE = { Lk: 0.535, a: 1.07, C: 1.57, Ck: 36.1, Cs: 0.0673, H: 1.51, Hk: 13.9, Hs: 0.12, Hd: 0.134, near: 0.0094, far: 0.115, fk: 0.501, power: 0.7 };
+/** Constants of labToUniform(): weight of lightness (L) and how fast it drops away from middle gray (s); stretch along a (a); weight of
+ *  chroma (C), its fade (k, p) and its change with hue (h1, h2). */
+const UNIFORM = { L: 135, s: 1.46, a: 1.06, C: 304, k: 211, p: 0.688, h1: 0.0852, h2: 0.0641 };
+/** Constants of perceivedBrightness(), all on the open chroma: weight of chroma (C), of a and of b, and of chroma times the cosine of twice the hue angle (hue). */
+const BRIGHTNESS = { C: 0.094, a: 0.046, b: -0.094, hue: 0.062 };
+/** Chroma c before the squeeze ("open", the C of draft 6) becomes C = GAIN·c / (1 + SQUEEZE·c). See research/fit_squeeze.py. */
+const GAIN = 1.3, SQUEEZE = 1.5;
+
+const dot = (row, v) => row[0] * v[0] + row[1] * v[1] + row[2] * v[2];
+const times = (m, v) => [dot(m[0], v), dot(m[1], v), dot(m[2], v)];
+const transpose = m => [0, 1, 2].map(i => m.map(row => row[i]));
+const product = (p, q) => p.map(row => times(transpose(q), row));
+function inverse([[a, b, c], [d, e, f], [g, h, i]]) {
+  const p = e * i - f * h, q = f * g - d * i, r = d * h - e * g;
+  const det = a * p + b * q + c * r;
+  return [[p, c * h - b * i, b * f - c * e],
+          [q, a * i - c * g, c * d - a * f],
+          [r, b * g - a * h, a * e - b * d]].map(row => row.map(v => v / det));
+}
+/** Linear RGB to XYZ from the x, y of red, green and blue, scaled so that RGB white is WHITE exactly. */
+function rgbToXyz(primaries) {
+  const colors = transpose(primaries.map(([x, y]) => [x / y, 1, (1 - x - y) / y]));
+  const amounts = times(inverse(colors), WHITE);
+  return colors.map(row => row.map((v, i) => v * amounts[i]));
+}
+
+/** XYZ to [l, y, s]. Every row maps white to 1. */
+const M_LYS = [ROW_L.map(v => v / dot(ROW_L, WHITE)), [0, 1, 0], ROW_S.map(v => v / dot(ROW_S, WHITE))];
+const M_LYS_INV = inverse(M_LYS);
+
+const PRIMARIES = {
+  srgb: [[0.64, 0.33], [0.30, 0.60], [0.15, 0.06]],
+  p3: [[0.680, 0.320], [0.265, 0.690], [0.150, 0.060]],
+  rec2020: [[0.708, 0.292], [0.170, 0.797], [0.131, 0.046]],
+};
+/** By name ('srgb', 'p3', 'rec2020'): linear RGB to [l, y, s] (`to`) and back (`from`); the largest l and s of any color in the gamut
+ *  (`maxL`, `maxS`); the largest l / y and s / y (`perY`). */
+const GAMUTS = {};
+for (const name in PRIMARIES) {
+  const to = product(M_LYS, rgbToXyz(PRIMARIES[name]));
+  const largest = row => row.reduce((sum, v) => sum + Math.max(v, 0), 0);
+  const largestPerY = row => Math.max(...row.map((v, i) => Math.max(v, 0) / to[1][i]));
+  GAMUTS[name] = { to, from: inverse(to), maxL: largest(to[0]), maxS: largest(to[2]), perY: [largestPerY(to[0]), largestPerY(to[2])] };
+}
+function gamutOf(name) {
+  const gamut = GAMUTS[name];
+  if (!gamut) throw new RangeError(`Evenlab: unknown gamut '${name}' (use 'srgb', 'p3' or 'rec2020')`);
+  return gamut;
+}
+
+// ---------------------------------------------------------------------------------------- curves
+const clamp = (v, low, high) => Math.min(high, Math.max(low, v));
+const TOE = 6 / 29;                                    // below TOE³ the curve f is a straight line
+
+// Cube root of a positive number: a guess from the bits of the float, then two of Halley's steps. Relative error below 2e-14.
+const FLOAT = new Float32Array(1), BITS = new Int32Array(FLOAT.buffer);
+function cbrt(t) {
+  FLOAT[0] = t;
+  BITS[0] = (BITS[0] / 3 | 0) + 709921077;
+  let root = FLOAT[0], cube = root * root * root;
+  root *= (cube + 2 * t) / (2 * cube + t);
+  cube = root * root * root;
+  return root * (cube + 2 * t) / (2 * cube + t);
+}
+
+// The curve f. From the toe up to 2 a table gives the cube root at the middle of a narrow step, and a short polynomial in the
+// distance from that middle does the rest: no division, relative error below 2e-11. Numbers are written out because this is the
+// hottest line there is: 216/24389 is TOE³, and there are 16 steps to that length.
+const STEPS_PER_UNIT = 16 * 24389 / 216;
+const ROOTS = new Float64Array(2 * Math.ceil(2 * STEPS_PER_UNIT) + 2);      // pairs: root of the middle, 1 / middle
+for (let i = 0; i < ROOTS.length; i += 2) {
+  const middle = (i / 2 + 0.5) / STEPS_PER_UNIT;
+  ROOTS[i] = Math.cbrt(middle);
+  ROOTS[i + 1] = 1 / middle;
+}
+function f(t) {
+  if (!(t > 216 / 24389)) return t * (841 / 108) + 4 / 29;
+  if (t >= 2) return cbrt(t);
+  const i = (t * (16 * 24389 / 216) | 0) * 2;
+  const e = t * ROOTS[i + 1] - 1, e2 = e * e;
+  return ROOTS[i] * (1 + e * (1 / 3) - e2 * (1 / 9 - e * (5 / 81) + e2 * (10 / 243 - e * (22 / 729))));
+}
+const fInverse = u => (u > TOE ? u * u * u : (u - 4 / 29) * (108 / 841));
+
+/** CIE L* / 100 of a relative luminance. */
+const lstar = y => 1.16 * f(y) - 0.16;
+/** Relative luminance Y of a lightness L. */
+const luminance = L => fInverse((L + 0.16) / 1.16);
+
+/** Linear light to the sRGB curve, for one channel. Negative values mirror positive ones. */
+function srgbEncode(v) {
+  const size = Math.abs(v);
+  if (size <= 0.0031308) return 12.92 * v;
+  const root = Math.cbrt(size);
+  const code = 1.055 * root * Math.sqrt(Math.sqrt(root)) - 0.055;           // root^(5/4) is size^(1/2.4), faster than pow
+  return v < 0 ? -code : code;
+}
+/** The sRGB curve back to linear light. */
+function srgbDecode(v) {
+  const size = Math.abs(v);
+  if (size <= 0.04045) return v / 12.92;
+  const base = (size + 0.055) / 1.055, light = base < 1 ? power24(base) : Math.pow(base, 2.4);
+  return v < 0 ? -light : light;
+}
+// x^2.4 for x in 0.09..1, the same way as f() above: a table and a short polynomial. Relative error below 1e-12, a quarter of the time of pow.
+const POWERS = new Float64Array(1024);                  // pairs: middle^2.4, 1 / middle
+for (let i = 0; i < 1024; i += 2) {
+  POWERS[i] = Math.pow((i / 2 + 0.5) / 512, 2.4);
+  POWERS[i + 1] = 512 / (i / 2 + 0.5);
+}
+function power24(x) {
+  const i = (x * 512 | 0) * 2, e = x * POWERS[i + 1] - 1;
+  return POWERS[i] * (1 + e * (2.4 + e * (1.68 + e * (0.224 - e * (0.0336 - e * 0.010752)))));
+}
+
+// ---------------------------------------------------------------------------------------- conversions
+// colors.map(labToLch) also passes an index and the list. Neither is meant as `out` or as a gamut, so numbers there are ignored.
+const target = out => (typeof out === 'object' ? out : [0, 0, 0]);
+
+/** Every function that takes a color passes it through here: text is read, and what is not a color is an error at once. */
+function asLab(color) {
+  if (typeof color === 'object' && color && Number.isFinite(color[0] + color[1] + color[2])) return color;
+  return readOrThrow(color);
+}
+function readOrThrow(color) {                          // apart, so that asLab() stays small enough for engines to build into its callers
+  if (typeof color === 'string') {
+    const lab = parse(color);
+    if (alphaOf(color) < 1) throw new TypeError(`Evenlab: '${color}' is see-through, and the result cannot be. Give a solid color, or parse() it first to drop the alpha`);
+    return lab;
+  }
+  const shown = color && typeof color === 'object' ? JSON.stringify(Array.from(color)) : String(color);
+  throw new TypeError(`Evenlab: expected CSS color text or [L, a, b], got ${shown}`);
+}
+
+const [[A00, A01], [A10, A11]] = A;
+const detA = A00 * A11 - A01 * A10;
+const B00 = A11 / detA, B01 = -A01 / detA, B10 = -A10 / detA, B11 = A00 / detA;       // the inverse of A
+
+// The squeeze and back. `opening` is the factor that opens a color of chroma C again. C never gets to GAIN / SQUEEZE = 0.87; no real color
+// comes near 0.8, and from there on the factor stays the same, so that any number at all gives some color.
+const squeezed = c => GAIN * c / (1 + SQUEEZE * c);
+const opening = C => 1 / Math.max(GAIN - SQUEEZE * C, 0.1);
+const opened = C => C * opening(C);
+
+// The formula at the top of this file, and back. m is a matrix from GAMUTS; the result goes to out[i], out[i + 1] and out[i + 2].
+function encode(m, red, green, blue, out, i) {
+  const m0 = m[0], m1 = m[1], m2 = m[2];
+  const y = f(m1[0] * red + m1[1] * green + m1[2] * blue);
+  const ly = f(m0[0] * red + m0[1] * green + m0[2] * blue) - y;
+  const ys = y - f(m2[0] * red + m2[1] * green + m2[2] * blue);
+  const a = A00 * ly + A01 * ys, b = A10 * ly + A11 * ys, k = GAIN / (1 + SQUEEZE * Math.sqrt(a * a + b * b));
+  out[i] = 1.16 * y - 0.16;
+  out[i + 1] = a * k;
+  out[i + 2] = b * k;
+  return out;
+}
+function decode(m, L, a, b, out, i) {
+  const m0 = m[0], m1 = m[1], m2 = m[2];
+  const fy = L * (1 / 1.16) + 4 / 29, k = opening(Math.sqrt(a * a + b * b));
+  a *= k;
+  b *= k;
+  const y = fInverse(fy), l = fInverse(fy + B00 * a + B01 * b), s = fInverse(fy - B10 * a - B11 * b);
+  out[i] = m0[0] * l + m0[1] * y + m0[2] * s;
+  out[i + 1] = m1[0] * l + m1[1] * y + m1[2] * s;
+  out[i + 2] = m2[0] * l + m2[1] * y + m2[2] * s;
+  return out;
+}
+const encodeColor = (m, c, out) => encode(m, c[0], c[1], c[2], target(out), 0);
+function decodeColor(m, color, out) {
+  const lab = asLab(color);
+  return decode(m, lab[0], lab[1], lab[2], target(out), 0);
+}
+
+/** CIE XYZ (D65, white Y = 1) -> Evenlab. */
+const xyzToEvenlab = (xyz, out) => encodeColor(M_LYS, xyz, out);
+const evenlabToXyz = (color, out) => decodeColor(M_LYS_INV, color, out);
+
+// The same two for sRGB, by far the most used, with its numbers as constants. That saves a tenth of the time.
+const SRGB_TO = GAMUTS.srgb.to, SRGB_FROM = GAMUTS.srgb.from;
+const [[LR, LG, LB], [YR, YG, YB], [SR, SG, SB]] = SRGB_TO;
+const [[RL, RY, RS], [GL, GY, GS], [BL, BY, BS]] = SRGB_FROM;
+/** Linear-light sRGB -> Evenlab. Values outside 0..1 are fine. */
+function linearSrgbToEvenlab(rgb, out) {
+  const red = rgb[0], green = rgb[1], blue = rgb[2];
+  const y = f(YR * red + YG * green + YB * blue);
+  const ly = f(LR * red + LG * green + LB * blue) - y;
+  const ys = y - f(SR * red + SG * green + SB * blue);
+  const a = A00 * ly + A01 * ys, b = A10 * ly + A11 * ys, k = GAIN / (1 + SQUEEZE * Math.sqrt(a * a + b * b));
+  out = target(out);
+  out[0] = 1.16 * y - 0.16;
+  out[1] = a * k;
+  out[2] = b * k;
+  return out;
+}
+/** Evenlab -> linear-light sRGB, not clipped. */
+function evenlabToLinearSrgb(color, out) {
+  const lab = asLab(color), k = opening(Math.sqrt(lab[1] * lab[1] + lab[2] * lab[2])), a = lab[1] * k, b = lab[2] * k;
+  const fy = lab[0] * (1 / 1.16) + 4 / 29;
+  const y = fInverse(fy), l = fInverse(fy + B00 * a + B01 * b), s = fInverse(fy - B10 * a - B11 * b);
+  out = target(out);
+  out[0] = RL * l + RY * y + RS * s;
+  out[1] = GL * l + GY * y + GS * s;
+  out[2] = BL * l + BY * y + BS * s;
+  return out;
+}
+
+/** Linear-light RGB of a gamut ('srgb', 'p3', 'rec2020') -> Evenlab. */
+function linearRgbToEvenlab(rgb, gamut = 'srgb', out) {
+  if (typeof gamut === 'number') return linearSrgbToEvenlab(rgb);
+  return encodeColor(gamutOf(gamut).to, rgb, out);
+}
+function evenlabToLinearRgb(color, gamut = 'srgb', out) {
+  if (typeof gamut === 'number') return evenlabToLinearSrgb(color);
+  return decodeColor(gamutOf(gamut).from, color, out);
+}
+
+/** Ordinary (gamma-encoded) sRGB in 0..1 -> Evenlab. */
+function srgbToEvenlab(rgb, out) {
+  return encode(SRGB_TO, srgbDecode(rgb[0]), srgbDecode(rgb[1]), srgbDecode(rgb[2]), target(out), 0);
+}
+/** Evenlab -> ordinary sRGB. Not clipped: call gamutMap() first if the color may lie outside sRGB. */
+function evenlabToSrgb(color, out) {
+  const rgb = evenlabToLinearSrgb(color, out);
+  for (let i = 0; i < 3; i++) rgb[i] = srgbEncode(rgb[i]);
+  return rgb;
+}
+
+// 8-bit sRGB codes without pow. Linear light of a code comes from a table. The other way, a table indexed by sqrt(v) gives a code that
+// is right or one too low, and one comparison with the point where the next code starts settles it.
+const LIGHT_OF_CODE = Float64Array.from({ length: 256 }, (_, code) => srgbDecode(code / 255));
+// A color halfway between two codes, such as hsl(0 0% 50%), gets the upper one, as in browsers: the 1e-8 keeps rounding errors out of it.
+const NEXT_CODE_AT = Float64Array.from({ length: 256 }, (_, code) => (code < 255 ? srgbDecode((code + 0.5) / 255) * (1 - 1e-8) : Infinity));
+const CODE_GUESS = new Uint8Array(1026);
+for (let i = 0, code = 0; i < 1026; i++) {
+  while ((i / 1024) ** 2 >= NEXT_CODE_AT[code]) code++;
+  CODE_GUESS[i] = code;
+}
+/** Linear value -> 8-bit sRGB code, clipped to 0..255. Same result as Math.round(255 * srgbEncode(v)). */
+function linearToSrgb8(v) {
+  if (!(v > 0)) return 0;
+  if (v >= 1) return 255;
+  const code = CODE_GUESS[Math.sqrt(v) * 1024 | 0];
+  return v >= NEXT_CODE_AT[code] ? code + 1 : code;
+}
+
+// ---------------------------------------------------------------------------------------- color text
+const DIGIT = new Uint8Array(128).fill(255);          // value of a hex digit by character code; 255 for anything else
+'0123456789abcdef'.split('').forEach((d, value) => { DIGIT[d.charCodeAt(0)] = DIGIT[d.toUpperCase().charCodeAt(0)] = value; });
+const HEX2 = Array.from({ length: 256 }, (_, code) => code.toString(16).padStart(2, '0'));
+
+/** The number 0xrrggbb of a hex color, or -1 if the text is not one. Alpha digits are checked and dropped. */
+function hexNumber(text) {
+  const start = text.charCodeAt(0) === 35 ? 1 : 0;    // 35 is '#'
+  const length = text.length - start, short = length === 3 || length === 4;
+  if (!short && length !== 6 && length !== 8) return -1;
+  let number = 0;
+  for (let i = 0; i < length; i++) {
+    const char = text.charCodeAt(start + i), digit = char < 128 ? DIGIT[char] : 255;
+    if (digit === 255) return -1;
+    if (short && i < 3) number = number << 8 | digit * 17;                  // 'f' stands for 'ff'
+    if (!short && i < 6) number = number << 4 | digit;
+  }
+  return number;
+}
+/** '#rgb', '#rgba', '#rrggbb' or '#rrggbbaa' (the # is optional, alpha is dropped) -> Evenlab. Throws on anything else. */
+function fromHex(hex, out) {
+  const n = typeof hex === 'string' ? hexNumber(hex) : -1;
+  if (n < 0) throw new TypeError(`Evenlab: '${hex}' is not a hex color`);
+  return encode(SRGB_TO, LIGHT_OF_CODE[n >> 16], LIGHT_OF_CODE[n >> 8 & 255], LIGHT_OF_CODE[n & 255], target(out), 0);
+}
+/** A color -> '#rrggbb', or a list of colors -> a list of those. Colors outside sRGB are gamut-mapped first. */
+function toHex(color) {
+  if (Array.isArray(color) && color.length && typeof color[0] !== 'number') return color.map(c => toHex(c));
+  const [r, g, b] = evenlabToLinearSrgb(gamutMap(color));
+  return '#' + HEX2[linearToSrgb8(r)] + HEX2[linearToSrgb8(g)] + HEX2[linearToSrgb8(b)];
+}
+
+const NAMES = 'aliceblue:f0f8ff antiquewhite:faebd7 aqua:00ffff aquamarine:7fffd4 azure:f0ffff beige:f5f5dc bisque:ffe4c4 black:000000 blanchedalmond:ffebcd blue:0000ff blueviolet:8a2be2 brown:a52a2a burlywood:deb887 cadetblue:5f9ea0 chartreuse:7fff00 chocolate:d2691e coral:ff7f50 cornflowerblue:6495ed cornsilk:fff8dc crimson:dc143c cyan:00ffff darkblue:00008b darkcyan:008b8b darkgoldenrod:b8860b darkgray:a9a9a9 darkgreen:006400 darkgrey:a9a9a9 darkkhaki:bdb76b darkmagenta:8b008b darkolivegreen:556b2f darkorange:ff8c00 darkorchid:9932cc darkred:8b0000 darksalmon:e9967a darkseagreen:8fbc8f darkslateblue:483d8b darkslategray:2f4f4f darkslategrey:2f4f4f darkturquoise:00ced1 darkviolet:9400d3 deeppink:ff1493 deepskyblue:00bfff dimgray:696969 dimgrey:696969 dodgerblue:1e90ff firebrick:b22222 floralwhite:fffaf0 forestgreen:228b22 fuchsia:ff00ff gainsboro:dcdcdc ghostwhite:f8f8ff gold:ffd700 goldenrod:daa520 gray:808080 green:008000 greenyellow:adff2f grey:808080 honeydew:f0fff0 hotpink:ff69b4 indianred:cd5c5c indigo:4b0082 ivory:fffff0 khaki:f0e68c lavender:e6e6fa lavenderblush:fff0f5 lawngreen:7cfc00 lemonchiffon:fffacd lightblue:add8e6 lightcoral:f08080 lightcyan:e0ffff lightgoldenrodyellow:fafad2 lightgray:d3d3d3 lightgreen:90ee90 lightgrey:d3d3d3 lightpink:ffb6c1 lightsalmon:ffa07a lightseagreen:20b2aa lightskyblue:87cefa lightslategray:778899 lightslategrey:778899 lightsteelblue:b0c4de lightyellow:ffffe0 lime:00ff00 limegreen:32cd32 linen:faf0e6 magenta:ff00ff maroon:800000 mediumaquamarine:66cdaa mediumblue:0000cd mediumorchid:ba55d3 mediumpurple:9370db mediumseagreen:3cb371 mediumslateblue:7b68ee mediumspringgreen:00fa9a mediumturquoise:48d1cc mediumvioletred:c71585 midnightblue:191970 mintcream:f5fffa mistyrose:ffe4e1 moccasin:ffe4b5 navajowhite:ffdead navy:000080 oldlace:fdf5e6 olive:808000 olivedrab:6b8e23 orange:ffa500 orangered:ff4500 orchid:da70d6 palegoldenrod:eee8aa palegreen:98fb98 paleturquoise:afeeee palevioletred:db7093 papayawhip:ffefd5 peachpuff:ffdab9 peru:cd853f pink:ffc0cb plum:dda0dd powderblue:b0e0e6 purple:800080 rebeccapurple:663399 red:ff0000 rosybrown:bc8f8f royalblue:4169e1 saddlebrown:8b4513 salmon:fa8072 sandybrown:f4a460 seagreen:2e8b57 seashell:fff5ee sienna:a0522d silver:c0c0c0 skyblue:87ceeb slateblue:6a5acd slategray:708090 slategrey:708090 snow:fffafa springgreen:00ff7f steelblue:4682b4 tan:d2b48c teal:008080 thistle:d8bfd8 tomato:ff6347 turquoise:40e0d0 violet:ee82ee wheat:f5deb3 white:ffffff whitesmoke:f5f5f5 yellow:ffff00 yellowgreen:9acd32';
+let hexOfName;                                         // made from NAMES on first use
+
+// CSS Color 4: lab() and lch() are relative to D50, so they need its white and the Bradford matrix to D65
+const D50 = [0.3457 / 0.3585, 1, (1 - 0.3457 - 0.3585) / 0.3585];
+const D50_TO_D65 = [[0.9554734527042182, -0.023098536874261423, 0.0632593086610217], [-0.028369706963208136, 1.0099954580058226, 0.021041398966943008], [0.012314001688319899, -0.020507696433477912, 1.3303659366080753]];
+const OKLAB_TO_LMS = [[1, 0.3963377773761749, 0.2158037573099136], [1, -0.1055613458156586, -0.0638541728258133], [1, -0.0894841775298119, -1.2914855480194092]];
+const LMS_TO_XYZ = [[1.2268798758459243, -0.5578149944602171, 0.2813910456659647], [-0.0405757452148008, 1.112286803280317, -0.0717110580655164], [-0.0763729366746601, -0.4214933324022432, 1.5869240198367816]];
+function cielabToEvenlab([L, a, b], out) {
+  const y = (L + 16) / 116, xyz = [y + a / 500, y, y - b / 200].map((u, i) => fInverse(u) * D50[i]);
+  return xyzToEvenlab(times(D50_TO_D65, xyz), out);
+}
+const oklabToEvenlab = (lab, out) => xyzToEvenlab(times(LMS_TO_XYZ, times(OKLAB_TO_LMS, lab).map(v => v ** 3)), out);
+const fromPolar = (L, C, h) => [L, C * Math.cos(h * RAD), C * Math.sin(h * RAD)];
+function rec2020Decode(v) {
+  const size = Math.abs(v);
+  return Math.sign(v) * (size < 0.08124285829863151 ? size / 4.5 : ((size + 0.09929682680944) / 1.09929682680944) ** (1 / 0.45));
+}
+/** How much of red, green and blue the pure color of a hue has. */
+const pureHue = h => [0, 8, 4].map(shift => {
+  const k = (((shift + h / 30) % 12) + 12) % 12;
+  return 0.5 - 0.5 * clamp(Math.min(k - 3, 9 - k), -1, 1);
+});
+
+/** A CSS number. A percentage is a share of `full`, an angle may carry a unit, `none` is 0. */
+function cssNumber(text, full = 1) {
+  if (text === 'none') return 0;
+  const match = /^([-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?)(%|deg|grad|rad|turn)?$/.exec(text);
+  if (!match) return NaN;
+  const unit = { '%': full / 100, deg: 1, grad: 0.9, rad: 1 / RAD, turn: 360 };
+  return +match[1] * (match[2] ? unit[match[2]] : 1);
+}
+const cssShare = text => clamp(cssNumber(text.replace('%', '')) / 100, 0, 1);      // '40%' and '40' are both 0.4 in hsl() and hwb()
+const cssChroma = (text, full) => Math.max(0, cssNumber(text, full));
+
+// How to read each CSS function. x, y and z are its three values as text. Numbers out of range are clamped where CSS does it too.
+const READ = {
+  rgb: (x, y, z, out) => srgbToEvenlab([x, y, z].map(v => clamp(cssNumber(v, 255) / 255, 0, 1)), out),
+  hsl(x, y, z, out) {
+    const saturation = cssShare(y), lightness = cssShare(z), reach = 2 * saturation * Math.min(lightness, 1 - lightness);
+    return srgbToEvenlab(pureHue(cssNumber(x)).map(v => lightness + reach * (v - 0.5)), out);
+  },
+  hwb(x, y, z, out) {
+    const white = cssShare(y), black = cssShare(z), sum = white + black;
+    return srgbToEvenlab(pureHue(cssNumber(x)).map(v => (sum >= 1 ? white / sum : v * (1 - sum) + white)), out);
+  },
+  lab: (x, y, z, out) => cielabToEvenlab([clamp(cssNumber(x, 100), 0, 100), cssNumber(y, 125), cssNumber(z, 125)], out),
+  lch: (x, y, z, out) => cielabToEvenlab(fromPolar(clamp(cssNumber(x, 100), 0, 100), cssChroma(y, 150), cssNumber(z)), out),
+  oklab: (x, y, z, out) => oklabToEvenlab([clamp(cssNumber(x), 0, 1), cssNumber(y, 0.4), cssNumber(z, 0.4)], out),
+  oklch: (x, y, z, out) => oklabToEvenlab(fromPolar(clamp(cssNumber(x), 0, 1), cssChroma(y, 0.4), cssNumber(z)), out),
+  evenlab: (x, y, z, out) => Object.assign(target(out), [cssNumber(x), cssNumber(y, 0.4), cssNumber(z, 0.4)]),
+  evenlch: (x, y, z, out) => lchToLab([cssNumber(x), cssNumber(y, 0.4), cssNumber(z)], out),
+};
+// The spaces of color(…)
+const READ_SPACE = {
+  srgb: srgbToEvenlab,
+  'srgb-linear': linearSrgbToEvenlab,
+  'display-p3': (v, out) => linearRgbToEvenlab(v.map(srgbDecode), 'p3', out),
+  rec2020: (v, out) => linearRgbToEvenlab(v.map(rec2020Decode), 'rec2020', out),
+  xyz: xyzToEvenlab,
+  'xyz-d65': xyzToEvenlab,
+  'xyz-d50': (v, out) => xyzToEvenlab(times(D50_TO_D65, v), out),
+};
+function readFunction(text, out) {
+  const match = /^([a-z]+)\(([^()]*)\)$/.exec(text);
+  if (!match) return null;
+  const name = match[1].replace(/^(rgb|hsl)a$/, '$1');
+  const values = match[2].split('/')[0].trim().split(/[\s,]+/);             // what follows a slash is alpha
+  const space = name === 'color' ? values.shift() : '';
+  if (values.length < 3) return null;
+  const [x, y, z] = values;
+  if (Object.hasOwn(READ, name)) return READ[name](x, y, z, out);
+  if (Object.hasOwn(READ_SPACE, space)) return READ_SPACE[space]([x, y, z].map(v => cssNumber(v)), out);
+  return null;
+}
+/** Any CSS color text -> Evenlab: hex, names, rgb(), hsl(), hwb(), lab(), lch(), oklab(), oklch(), color(), and evenlab() and
+ *  evenlch() written the same way. Alpha is dropped: alphaOf() reads it. 'transparent' is black, as in CSS. Throws TypeError on
+ *  anything else. Other functions that are given a see-through color as text throw, unless they can keep the alpha. */
+function parse(text, out) {
+  const clean = String(text).trim().toLowerCase();
+  if (hexNumber(clean) >= 0) return fromHex(clean, out);
+  if (clean === 'transparent') return fromHex('000', out);
+  hexOfName ??= new Map(NAMES.split(' ').map(entry => entry.split(':')));
+  if (hexOfName.has(clean)) return fromHex(hexOfName.get(clean), out);
+  const lab = readFunction(clean, out);
+  if (!lab || !Number.isFinite(lab[0] + lab[1] + lab[2])) throw new TypeError(`Evenlab: '${text}' is not a color this library can read`);
+  return lab;
+}
+/** The alpha of a color, 0 (invisible) to 1 (solid). Everything but text is solid. */
+function alphaOf(color) {
+  if (typeof color !== 'string') return 1;
+  const clean = color.trim().toLowerCase();
+  if (clean === 'transparent') return 0;
+  if (hexNumber(clean) >= 0) {
+    const digits = clean.replace('#', '');
+    return digits.length === 4 ? DIGIT[digits.charCodeAt(3)] / 15 : digits.length === 8 ? parseInt(digits.slice(6), 16) / 255 : 1;
+  }
+  const inside = /\(([^()]*)\)$/.exec(clean);
+  if (!inside) return 1;
+  const [values, afterSlash] = inside[1].split('/');
+  const text = afterSlash ?? values.trim().split(/[\s,]+/)[clean.startsWith('color(') ? 4 : 3];     // rgba(1, 2, 3, .5) has no slash
+  const alpha = text === undefined ? 1 : cssNumber(text.trim());
+  if (Number.isNaN(alpha)) throw new TypeError(`Evenlab: cannot read the alpha of '${color}'`);
+  return clamp(alpha, 0, 1);
+}
+
+// ---------------------------------------------------------------------------------------- hue
+// Colors that people see as one hue do not lie on a quite straight line from gray, in any space of this kind. So the h of [L, C, h] is
+// the hue people see, and the angle in the a-b plane follows from it. With the open chroma c, q = c / (1 + c) and w = L − ½:
+//   angle = h − q·F(h) − w·G(h) − (HB0·q + HB1·w)·exp(−4·(1 + sin h))
+// F and G are HF and HG times [1, cos h, sin h]. The last term is a bump around blue.
+const HF = [-0.0292, -0.1398, -0.0754], HG = [0.0557, -0.0988, -0.2376], HB = [-0.5594, 0.1603], RAD = Math.PI / 180;
+
+/** The two sums of that formula, which depend on the hue only: angle = h − q·(first) − w·(second). */
+function hueTerms(hue) {
+  const cos = Math.cos(hue), sin = Math.sin(hue), bump = Math.exp(-4 * (1 + sin));
+  return { q: HF[0] + HF[1] * cos + HF[2] * sin + HB[0] * bump, w: HG[0] + HG[1] * cos + HG[2] * sin + HB[1] * bump };
+}
+/** The angle in the a-b plane of a hue. Both in radians; c is the open chroma. */
+function planeAngle(L, c, hue) {
+  const { q, w } = hueTerms(hue);
+  return hue - c / (1 + c) * q - (L - 0.5) * w;
+}
+/** The other way: planeAngle() solved for the hue with Newton's method. */
+function hueOfAngle(L, c, angle) {
+  const q = c / (1 + c), w = L - 0.5;
+  const k0 = q * HF[0] + w * HG[0], k1 = q * HF[1] + w * HG[1], k2 = q * HF[2] + w * HG[2], k3 = q * HB[0] + w * HB[1];
+  let hue = angle;
+  for (let i = 0; i < 7; i++) {
+    const cos = Math.cos(hue), sin = Math.sin(hue), bump = k3 * Math.exp(-4 * (1 + sin));
+    const error = hue - k0 - k1 * cos - k2 * sin - bump - angle;
+    const step = error / (1 + k1 * sin - k2 * cos + 4 * cos * bump);
+    hue -= step;
+    if (Math.abs(step) < 1e-6) break;                  // the error is now about the square of that
+  }
+  return hue;
+}
+/** [L, C, h] -> [L, a, b]. h is in degrees: one h looks like one hue, light or dark, dull or vivid. */
+function lchToLab(lch, out) {
+  const L = lch[0], C = lch[1], angle = planeAngle(L, opened(C), lch[2] * RAD);
+  out = target(out);
+  out[0] = L;
+  out[1] = C * Math.cos(angle);
+  out[2] = C * Math.sin(angle);
+  return out;
+}
+/** A color -> [L, C, h], h in 0..360. Grays get h = 0. */
+function labToLch(color, out) {
+  const lab = asLab(color), L = lab[0], a = lab[1], b = lab[2], C = Math.sqrt(a * a + b * b);
+  const degrees = C > 1e-9 ? hueOfAngle(L, opened(C), Math.atan2(b, a)) / RAD : 0;
+  out = target(out);
+  out[0] = L;
+  out[1] = C;
+  out[2] = (degrees % 360 + 360) % 360;
+  return out;
+}
+
+// ---------------------------------------------------------------------------------------- gamut
+const SCRATCH = [0, 0, 0];
+/** Is the color inside the gamut ('srgb', 'p3', 'rec2020')? */
+function inGamut(color, gamut = 'srgb', tolerance = 1e-6) {
+  if (typeof gamut === 'number') return inGamut(color);
+  const rgb = decodeColor(gamutOf(gamut).from, color, SCRATCH), r = rgb[0], g = rgb[1], b = rgb[2], low = -tolerance, high = 1 + tolerance;
+  return r >= low && r <= high && g >= low && g <= high && b >= low && b <= high;
+}
+
+/** What firstExit() needs to know about one lightness of a gamut. Each channel is ofL·l + gray + ofS·s. */
+function gamutSlice(L, { from, maxL, maxS, perY }) {
+  const fy = (L + 0.16) / 1.16, y = fInverse(fy);
+  // Along a ray, l and s bend by at most `bend` times the square of the ray's share in them: half the second derivative of u³ is 3u, and
+  // inside the gamut u stays below the cube root of these two limits. On the straight part of the curve nothing bends.
+  const bend = limit => (limit > TOE ** 3 ? 3 * cbrt(limit) : 0);
+  return { shows: L > 0 && L < 1, fy, y, from, bendL: bend(Math.min(maxL, perY[0] * y)), bendS: bend(Math.min(maxS, perY[1] * y)) };
+}
+/** Where room + slope·x − bend·x² first gets to zero, for a room above 0. */
+function firstZero(room, slope, bend) {
+  const root = Math.sqrt(slope * slope + 4 * bend * room);
+  return slope > 0 ? (slope + root) / (2 * bend) : 2 * room / (root - slope);
+}
+/** The smaller of `step` and the way until a channel first gets to 0 or 1. down and up: how strongly it can bend towards each. */
+function stepToLimit(step, value, slope, down, up) {
+  // most limits are further away than the closest one so far, and then no root is needed
+  if (value + step * (slope - step * down) < 0) step = firstZero(value, slope, down);
+  if (1 - value - step * (slope + step * up) < 0) step = firstZero(1 - value, -slope, up);
+  return step;
+}
+const above0 = v => (v > 0 ? v : 0);
+/** Open chroma at which the ray from gray in direction (cos, sin) of the a-b plane first leaves the gamut.
+ *  Red, green and blue must each stay above 0 and below 1. How far a channel is from a limit, how fast that changes and how
+ *  strongly it can bend give a distance that is safe to go. The walk takes the smallest of the six, so it cannot jump over an exit.
+ *  Close to the exit this is Newton's method: about four steps are enough. */
+function firstExit({ shows, fy, y, from, bendL, bendS }, cos, sin) {
+  if (!shows) return 0;
+  const red = from[0], green = from[1], blue = from[2];                      // by index: taking arrays apart with [a, b] costs time here
+  const rl = red[0], ry = red[1], rs = red[2], gl = green[0], gy = green[1], gs = green[2], bl = blue[0], by = blue[1], bs = blue[2];
+  const dirL = B00 * cos + B01 * sin, dirS = -B10 * cos - B11 * sin;        // how fast f(l) and f(s) change along the ray
+  const curveL = dirL * dirL * bendL, curveS = dirS * dirS * bendS;
+  const downR = above0(-rl) * curveL + above0(-rs) * curveS, upR = downR + rl * curveL + rs * curveS;
+  const downG = above0(-gl) * curveL + above0(-gs) * curveS, upG = downG + gl * curveL + gs * curveS;
+  const downB = above0(-bl) * curveL + above0(-bs) * curveS, upB = downB + bl * curveL + bs * curveS;
+  const grayR = ry * y, grayG = gy * y, grayB = by * y;
+  let c = 0;
+  for (let i = 0; i < 4096; i++) {
+    const fl = fy + c * dirL, fs = fy + c * dirS;
+    const l = fInverse(fl), slopeL = dirL * (fl > TOE ? 3 * fl * fl : 108 / 841);
+    const s = fInverse(fs), slopeS = dirS * (fs > TOE ? 3 * fs * fs : 108 / 841);
+    const r = rl * l + grayR + rs * s, g = gl * l + grayG + gs * s, b = bl * l + grayB + bs * s;
+    if (r <= 0 || r >= 1 || g <= 0 || g >= 1 || b <= 0 || b >= 1) return c;
+    let step = stepToLimit(4, r, rl * slopeL + rs * slopeS, downR, upR);
+    step = stepToLimit(step, g, gl * slopeL + gs * slopeS, downG, upG);
+    step = stepToLimit(step, b, bl * slopeL + bs * slopeS, downB, upB);
+    c += step;
+    if (!(step > 1e-5)) break;                          // what is left is about the square of that
+  }
+  return c;
+}
+/** maxChroma() as open chroma. */
+function mostOpen(L, h, gamut) {
+  const slice = gamutSlice(L, gamutOf(gamut)), hue = h * RAD;
+  // The line of one hue is slightly curved, so its direction depends on the chroma that we look for: find the c whose own direction
+  // leaves the gamut at c, with the secant method.
+  const { q: hueQ, w: hueW } = hueTerms(hue), still = hue - (L - 0.5) * hueW;
+  const miss = c => {
+    const angle = still - c / (1 + c) * hueQ;
+    return firstExit(slice, Math.cos(angle), Math.sin(angle)) - c;
+  };
+  let last = 0.2 + miss(0.2), lastMiss = miss(last), c = last + lastMiss;
+  for (let i = 0; i < 20 && Math.abs(lastMiss) > 1e-7; i++) {
+    const nowMiss = miss(c), change = lastMiss - nowMiss;
+    if (!(Math.abs(change) > 1e-15)) break;
+    const next = Math.max(0, c + nowMiss * (c - last) / change);
+    last = c;
+    lastMiss = nowMiss;
+    c = next;
+  }
+  return c;
+}
+/** Largest chroma the gamut can show at lightness L and hue h (degrees). */
+function maxChroma(L, h, gamut = 'srgb') {
+  return squeezed(mostOpen(L, h, gamut));
+}
+const HALF_DEGREE = RAD / 2;
+/** The nearest color the gamut can show with the same lightness, so contrast does not change. Mostly this takes chroma away. The
+ *  hue moves half as far as the closest match by deltaE() would ask for, which tracks the original better than keeping either
+ *  hue or closeness alone. L is clamped to 0..1; colors inside the gamut come back unchanged. */
+function gamutMap(color, gamut = 'srgb', out) {
+  if (typeof gamut === 'number') return gamutMap(color);
+  const lab = asLab(color), L = clamp(lab[0], 0, 1), a = lab[1], b = lab[2];
+  out = target(out);
+  out[0] = L;
+  out[1] = a;
+  out[2] = b;
+  if (inGamut(out, gamut)) return out;
+
+  const C = Math.sqrt(a * a + b * b), open = opened(C), cosWanted = a / C, sinWanted = b / C, slice = gamutSlice(L, gamutOf(gamut));
+  const turnTo = by => {                                // the most the gamut can show in a direction `by` away from the wanted one
+    const c = Math.cos(by), s = Math.sin(by), cos = cosWanted * c - sinWanted * s, sin = sinWanted * c + cosWanted * s;
+    const most = squeezed(Math.min(open, firstExit(slice, cos, sin)));
+    out[1] = most * cos;
+    out[2] = most * sin;
+    return out;
+  };
+  const wanted = [L, a, b], distance = turn => rankedDifference(wanted, turnTo(turn * HALF_DEGREE));
+  // Find the turn with the smallest distance, to half a degree. Walk in steps of 8 degrees until neither side is closer, then go to the
+  // tip of the parabola through the three and on in steps of 2 degrees, then of half a degree. Going to half a degree at once would now
+  // and then stop in a dip beside the best turn. After a step to one side, the distance on the other is known already.
+  let turn = 0, here = distance(0), step = 16, left = distance(-step), right = distance(step);
+  for (let i = 0; i < 200; i++) {
+    if (right < here && right <= left) {
+      turn += step;
+      left = here;
+      here = right;
+      right = distance(turn + step);
+    } else if (left < here) {
+      turn -= step;
+      right = here;
+      here = left;
+      left = distance(turn - step);
+    } else {
+      const bend = right + left - 2 * here, tip = bend > 1e-12 ? step * (left - right) / (2 * bend) : 0;
+      if (step === 1) { turn += tip; break; }
+      const jump = Math.round(tip);
+      step = step > 4 ? 4 : 1;
+      if (jump) here = distance(turn += jump);
+      left = distance(turn - step);
+      right = distance(turn + step);
+    }
+  }
+  return turnTo(turn / 2 * HALF_DEGREE);
+}
+
+/** A color -> [L, S, h]: S is chroma as a share (0..1) of the most the gamut can show at that lightness and hue. */
+function labToLsh(color, gamut = 'srgb', out) {
+  if (typeof gamut === 'number') return labToLsh(color);
+  const lch = labToLch(color, out), most = lch[1] > 1e-9 ? maxChroma(lch[0], lch[2], gamut) : 0;
+  lch[1] = most > 0 ? lch[1] / most : 0;
+  return lch;
+}
+/** [L, S, h] -> [L, a, b]. Every L and S in 0..1 with any hue is a color the gamut can show, so sliders have no dead ends. */
+function lshToLab(lsh, gamut = 'srgb', out) {
+  if (typeof gamut === 'number') return lshToLab(lsh);
+  return lchToLab([lsh[0], lsh[1] * maxChroma(lsh[0], lsh[2], gamut), lsh[2]], out);
+}
+
+// ---------------------------------------------------------------------------------------- random colors
+/** Repeatable stand-in for Math.random (the generator mulberry32). */
+function seededRandom(seed) {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6D2B79F5) | 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 2 ** 32;
+  };
+}
+/** A limit given as one number or as [from, to]. */
+const range = limit => (typeof limit === 'number' ? [limit, limit] : limit);
+const lightnessRange = limit => range(limit).map(v => clamp(v, 0, 1));
+
+const PICK_K = 2.5;             // picks are even in log(1 + PICK_K·c) of the open chroma c: then CAM16-UCS, CIEDE2000 and OSA-UCS all rate them as even as possible
+const evenRadius = c => Math.log1p(PICK_K * c);
+// Largest open chroma of a gamut in each of 100 bands of lightness, made on first use. At any lightness it lies on an edge of the RGB cube.
+const BAND_CHROMA = {};
+function bandChroma(gamut) {
+  if (BAND_CHROMA[gamut]) return BAND_CHROMA[gamut];
+  const { to } = gamutOf(gamut), most = new Float64Array(100), rgb = [0, 0, 0], lab = [0, 0, 0];
+  for (let axis = 0; axis < 3; axis++) for (let corner = 0; corner < 4; corner++) for (let i = 0; i <= 1000; i++) {
+    rgb[axis] = (i / 1000) ** 3;
+    rgb[(axis + 1) % 3] = corner & 1;
+    rgb[(axis + 2) % 3] = corner >> 1;
+    encodeColor(to, rgb, lab);
+    const band = bandOf(lab[0]), c = 1.01 * opened(Math.sqrt(lab[1] * lab[1] + lab[2] * lab[2]));
+    for (let k = Math.max(0, band - 1); k <= Math.min(99, band + 1); k++) most[k] = Math.max(most[k], c);    // a little too much is safe
+  }
+  return (BAND_CHROMA[gamut] = { bands: most, reach: most.map(C => evenRadius(C) ** 2), reachVivid: most.map(C => C * C) });
+}
+const bandOf = L => clamp(Math.floor(L * 100), 0, 99);
+
+/** A random color, every perceptibly different color of the gamut being about equally likely. Returns [L, a, b].
+ *  Limits, each a [from, to] pair or one fixed number: L in 0..1, C (chroma), h (hue in degrees; [330, 30] runs through 0).
+ *  vivid: true spreads picks evenly before strong chroma is squeezed, which gives more saturated colors.
+ *  random: the source of random numbers, for example seededRandom(1). Throws if no color meets the limits. */
+function randomColor(limits, out) {
+  return colorPicker(limits)(out);
+}
+/** randomColor() for many colors with the same limits: the limits are worked out once. */
+function colorPicker({ L = [0, 1], C = [0, Infinity], h = [0, 360], gamut = 'srgb', vivid = false, random = Math.random } = {}) {
+  const [L0, L1] = lightnessRange(L), [C0, C1] = range(C).map(opened), [h0, h1] = range(h);
+  const arc = h1 < h0 ? (h1 - h0) % 360 + 360 : Math.min(360, h1 - h0);
+  if (L0 === L1 && (L0 === 0 || L0 === 1) && C0 <= 0) {                     // black or white: no volume to pick from
+    return out => Object.assign(target(out), [L0, 0, 0]);
+  }
+  // from here on, chroma is open
+  const radius = c => (vivid ? c : evenRadius(c)), chromaOf = r => (vivid ? r : Math.expm1(r) / PICK_K);
+  const { bands, [vivid ? 'reachVivid' : 'reach']: reach } = bandChroma(gamut);
+  let most = 0;
+  for (let k = bandOf(L0); k <= bandOf(L1); k++) most = Math.max(most, bands[k]);
+  most = Math.min(most, C1);
+  const inner = radius(C0) ** 2, outer = radius(most) ** 2;
+  // Try in a ring around the gray axis that holds the gamut, until a color lands inside. The square root makes the ring evenly filled.
+  const tries = C0 <= most && L0 <= L1 ? 100000 : 0;
+  return out => {
+    out = target(out);
+    for (let i = 0; i < tries; i++) {
+      const share = inner + random() * (outer - inner), hue = (h0 + random() * arc) * RAD, lightness = L0 + random() * (L1 - L0);
+      if (share > reach[bandOf(lightness)]) continue;   // more chroma than this lightness has in any hue: a third of the misses
+      const c = chromaOf(Math.sqrt(share)), angle = arc < 360 ? planeAngle(lightness, c, hue) : hue, C = squeezed(c);
+      out[0] = lightness;
+      out[1] = C * Math.cos(angle);
+      out[2] = C * Math.sin(angle);
+      if (inGamut(out, gamut, 0)) return out;
+    }
+    throw new RangeError('Evenlab: no color of the gamut meets these limits');
+  };
+}
+
+/** The color as people with full, red-blind and green-blind vision see it, or only the first of these. */
+const views = (lab, colorBlind) => (colorBlind ? [lab, simulateColorBlindness(lab, 'protan'), simulateColorBlindness(lab, 'deutan')] : [lab]);
+
+/** n random colors that keep their distance from each other and from the colors in `avoid`.
+ *  colorBlind: true also keeps them apart as people with red or green color blindness see them.
+ *  Takes the limits of randomColor() too. Earlier colors stay the same if you ask for more with the same seed. */
+function spreadColors(n, { avoid = [], colorBlind = false, ...limits } = {}) {
+  const difference = limits.vivid ? openDistance : rankedDifference;
+  const taken = avoid.map(color => views(asLab(color), colorBlind)), colors = [], pick = colorPicker(limits);
+  /** Distance to the closest color taken, in the view where it is smallest. Stops early once that is below `enough`. */
+  const roomFor = (candidate, enough) => {
+    let room = Infinity;
+    for (let i = 0; i < taken.length && room > enough; i++) {
+      for (let v = 0; v < candidate.length; v++) room = Math.min(room, difference(candidate[v], taken[i][v]));
+    }
+    return room;
+  };
+  while (colors.length < n) {
+    const tries = taken.length ? 20 + 10 * taken.length : 1;
+    let best = null, bestRoom = -1;
+    for (let k = 0; k < tries; k++) {
+      const candidate = views(pick(), colorBlind), room = roomFor(candidate, bestRoom);
+      if (room > bestRoom) { bestRoom = room; best = candidate; }
+    }
+    taken.push(best);
+    colors.push(best[0]);
+  }
+  return colors;
+}
+
+const NEAR_GRAY = squeezed(0.06); // the colorful part of a palette starts at this chroma
+/** How many of n palette colors are black, gray or white: the share asked for, but some even in a small palette. */
+function neutralCount(n, share, [C0, C1]) {
+  if (C0 > 0) return 0;
+  if (C1 < NEAR_GRAY) return n;
+  if (n <= 2 || !(share > 0)) return 0;
+  return Math.min(n, Math.max(Math.round(n * share), Math.min(3, Math.round(n / 4))));
+}
+/** Drops the most crowded of the points, one after another, until `keep` are left; the first `fixed` points always stay. Points are
+ *  labToUniform() arrays. Returns which of the others are left. */
+function leastCrowded(points, fixed, keep) {
+  let count = points.length;
+  const x = Float64Array.from(points, p => p[0]), y = Float64Array.from(points, p => p[1]), z = Float64Array.from(points, p => p[2]);
+  const crowd = new Float64Array(count), left = Int32Array.from(points, (_, i) => i);
+  /** Adds what point i does to the points from `first` up to `end`, times `sign`. Returns the sum. */
+  const push = (i, first, end, sign) => {
+    const xi = x[i], yi = y[i], zi = z[i];
+    let sum = 0;
+    for (let j = first; j < end; j++) {
+      const dx = xi - x[j], dy = yi - y[j], dz = zi - z[j], near = 1 / (dx * dx + dy * dy + dz * dz + 1), near2 = near * near;
+      const crowding = near2 * near2;
+      crowd[j] += sign * crowding;
+      sum += crowding;
+    }
+    return sum;
+  };
+  for (let i = fixed; i < count; i++) crowd[i] = push(i, 0, i, 1);
+  for (; count - fixed > keep; count--) {
+    let worst = fixed;
+    for (let i = fixed; i < count; i++) if (crowd[i] > crowd[worst]) worst = i;
+    push(worst, fixed, count, -1);
+    for (const list of [x, y, z, crowd, left]) list.copyWithin(worst, worst + 1, count);     // close the gap
+  }
+  return [...left.subarray(fixed, count)];
+}
+/** n random colors that together show the whole range of the gamut: black, grays and white, then colors of every hue, from pale to
+ *  vivid and from dark to light, each standing for about the same share of all colors. Neutrals come first, dark to light, then the
+ *  others in order of hue. neutral: the share of black, grays and white (0.15, but at least three of them from ten colors on; 0 for
+ *  none). Takes the limits of randomColor() too. */
+function randomPalette(n, { neutral = 0.15, L = [0, 1], C = [0, Infinity], random = Math.random, ...limits } = {}) {
+  const [L0, L1] = lightnessRange(L), [C0, C1] = range(C), neutrals = neutralCount(n, neutral, [C0, C1]);
+  const colors = Array.from({ length: neutrals }, (_, i) => {
+    // evenly spaced from the darkest to the lightest, shifted at random; the ends often land on pure black or white
+    const shift = random() - 0.5, at = neutrals > 1 ? (i + 0.5 * shift) / (neutrals - 1) : 0.5 + 1.5 * shift;
+    return [L0 + (L1 - L0) * clamp(at, 0, 1), 0, 0];
+  });
+  const rest = n - neutrals;
+  if (rest <= 0) return colors;
+  const pool = [...colors], draws = rest * clamp(Math.ceil(1200 / n), 6, 40);
+  const pick = colorPicker({ L: [L0, L1], C: [Math.max(C0, Math.min(NEAR_GRAY, C1)), C1], ...limits, random });
+  for (let i = 0; i < draws; i++) pool.push(pick());
+  const kept = leastCrowded(pool.map(c => labToUniform(c)), neutrals, rest).map(i => pool[i]);
+  const turn = new Map(kept.map(c => [c, (Math.atan2(c[2], c[1]) + 2 * Math.PI) % (2 * Math.PI)]));
+  return [...colors, ...kept.sort((p, q) => turn.get(p) - turn.get(q))];
+}
+
+// ---------------------------------------------------------------------------------------- chart colors
+// The inner loops of mostDistinct(), each a function of its own so that engines optimize it well.
+/** Lowers room[i] to the distance between candidate i and the one that `gap` belongs to. Returns the candidate with the most room left. */
+function takeRoom(room, gap) {
+  let top = 0, most = -1;
+  for (let i = 0; i < room.length; i++) {
+    const distance = gap[i], own = room[i] < distance ? room[i] : distance;
+    room[i] = own;
+    if (own > most) { most = own; top = i; }
+  }
+  return top;
+}
+/** Keeps those of the first `count` entries of `list` whose distance is above `limit`. Returns how many. Free of branches that depend on
+ *  the distances: processors cannot guess those, and a wrong guess costs more than the rest of the loop. */
+function keepFarther(list, count, gap, limit) {
+  let kept = 0;
+  for (let k = 0; k < count; k++) {
+    const i = list[k];
+    list[kept] = i;
+    kept += +(gap[i] > limit);
+  }
+  return kept;
+}
+/** The candidate with the most room when only the picks behind `gaps` are there, if it has more than `least`; else -1. */
+function roomiest(gaps, free, least, list) {
+  let top = -1, limit = least + 1e-4, count = free.length;
+  for (let i = 0; i < count; i++) list[i] = i;
+  count = keepFarther(list, count, free, limit);
+  for (let j = 0; j < gaps.length && count; j++) count = keepFarther(list, count, gaps[j], limit);
+  for (let k = 0; k < count; k++) {
+    const i = list[k];
+    let own = free[i];
+    for (let j = 0; j < gaps.length; j++) if (gaps[j][i] < own) own = gaps[j][i];
+    if (own > limit) { top = i; limit = own + 1e-4; }
+  }
+  return top;
+}
+/** Distance from candidate i to the closest of the picks, leaving out pick k, and of the fixed colors. */
+function roomOf(i, picks, k, gapsOf, free) {
+  const gap = gapsOf(i);
+  let own = free[i];
+  for (let j = 0; j < picks.length; j++) if (j !== k && gap[picks[j]] < own) own = gap[picks[j]];
+  return own;
+}
+/** Picks n of the candidates so that the closest two, or a candidate and its closest fixed color, are as far apart as possible.
+ *  gapsOf(i) gives the distances from candidate i to all candidates, free[i] is its distance to the closest fixed color. */
+function mostDistinct(n, gapsOf, free) {
+  const count = free.length, room = new Float32Array(count), list = new Int32Array(count);
+  let best = [], bestRoom = -1;
+  for (let start = 0; start < 60; start++) {
+    // begin somewhere and always add the candidate with the most room
+    const picks = [Math.floor(start * count / 60)];
+    room.set(free);
+    while (picks.length < n) picks.push(takeRoom(room, gapsOf(picks[picks.length - 1])));
+    // then keep moving whichever of the tightest picks can gain most
+    let rooms = picks.map((i, k) => roomOf(i, picks, k, gapsOf, free)), tightest = Math.min(...rooms);
+    for (let round = 0; round < 60; round++) {
+      let move = -1, to = -1, gain = tightest;
+      for (let k = 0; k < n; k++) if (rooms[k] <= tightest + 1e-6) {
+        const place = roomiest(picks.filter((_, j) => j !== k).map(gapsOf), free, gain, list);
+        if (place >= 0) { gain = roomOf(place, picks, k, gapsOf, free); to = place; move = k; }
+      }
+      if (move < 0) break;
+      picks[move] = to;
+      rooms = picks.map((i, k) => roomOf(i, picks, k, gapsOf, free));
+      tightest = Math.min(...rooms);
+    }
+    if (tightest > bestRoom) { bestRoom = tightest; best = picks; }
+  }
+  return best;
+}
+/** Puts the picks in order: the two furthest apart, then always the one furthest from those before it. */
+function mostDistinctFirst(picks, gapsOf, free) {
+  if (picks.length < 2) return picks;
+  let pair = [], widest = -1;
+  for (const i of picks) for (const j of picks) {
+    if (i === j) break;
+    const gap = gapsOf(i)[j];
+    if (gap > widest) { widest = gap; pair = [i, j]; }
+  }
+  const order = pair, left = picks.filter(i => !pair.includes(i));
+  const room = i => order.reduce((r, j) => Math.min(r, gapsOf(i)[j]), free[i]);
+  while (left.length) {
+    const next = left.reduce((top, i) => (room(i) > room(top) ? i : top));
+    order.push(next);
+    left.splice(left.indexOf(next), 1);
+  }
+  return order;
+}
+/** labToUniform() of the colors as each kind of vision sees them, nine numbers per color. Without `colorBlind` they are three times the same. */
+function seenPoints(colors, colorBlind) {
+  const points = new Float64Array(9 * colors.length);
+  colors.forEach((color, i) => {
+    const seen = views(color, colorBlind);
+    for (let v = 0; v < 3; v++) points.set(labToUniform(seen[v] ?? color), 9 * i + 3 * v);
+  });
+  return points;
+}
+/** Distances from color i of `p` to the first colors of `q`, as many as fit in `gap`, each in the view where it is smallest. Full color
+ *  vision asks for `fullVision` times as much as the color-blind views; without that, reds and pinks go missing. */
+function distancesFrom(p, i, q, gap, fullVision) {
+  const at = 9 * i, a = p[at], b = p[at + 1], c = p[at + 2], d = p[at + 3], e = p[at + 4], f = p[at + 5], g = p[at + 6], h = p[at + 7], k = p[at + 8];
+  for (let j = 0, m = 0; j < gap.length; j++, m += 9) {
+    const x0 = a - q[m], y0 = b - q[m + 1], z0 = c - q[m + 2], x1 = d - q[m + 3], y1 = e - q[m + 4], z1 = f - q[m + 5];
+    const x2 = g - q[m + 6], y2 = h - q[m + 7], z2 = k - q[m + 8], d1 = x1 * x1 + y1 * y1 + z1 * z1, d2 = x2 * x2 + y2 * y2 + z2 * z2;
+    gap[j] = Math.min(Math.sqrt(x0 * x0 + y0 * y0 + z0 * z0) / fullVision, Math.sqrt(Math.min(d1, d2)));
+  }
+  return gap;
+}
+const PULL_ROUNDS = 160, PULL_TRIES = 40;
+/** Moves the colors of a chart, one of the tightest at a time, to better places close by, until the closest ones are as far apart as they get.
+ *  The candidates of chartColors() are only a sample, so the best places lie between them. allowed() says whether a color meets the limits.
+ *  roomAt(p, i, q, skip) is the distance from point i of p to the closest point of q but `skip`, or to the closest fixed color. */
+function pullApart(colors, [L0, L1], [C0, C1], allowed, pointsOf, roomAt) {
+  const random = seededRandom(8), n = colors.length, tries = Array.from({ length: PULL_TRIES }, () => [0, 0, 0]);
+  colors = colors.map(c => [...c]);
+  const points = pointsOf(colors);
+  for (let round = 0; round < PULL_ROUNDS; round++) {
+    const rooms = colors.map((_, i) => roomAt(points, i, points, i));
+    const i = colors.map((_, k) => k).sort((p, q) => rooms[p] - rooms[q])[round % Math.min(4, n)];
+    const reach = 0.12 * Math.pow(0.97, round);         // smaller and smaller moves
+    for (const lab of tries) {
+      for (let k = 0; k < 3; k++) lab[k] = colors[i][k] + reach * (2 * random() - 1);
+      const C = Math.sqrt(lab[1] * lab[1] + lab[2] * lab[2]), fit = clamp(C, C0, C1) / Math.max(C, 1e-9);
+      lab[0] = clamp(lab[0], L0, L1);
+      lab[1] *= fit;
+      lab[2] *= fit;
+    }
+    const places = pointsOf(tries);
+    let best = -1, most = rooms[i] + 1e-4;
+    for (let k = 0; k < PULL_TRIES; k++) {
+      const room = roomAt(places, k, points, i);
+      if (room > most && allowed(tries[k])) { most = room; best = k; }
+    }
+    if (best < 0) continue;
+    colors[i] = [...tries[best]];
+    points.set(places.subarray(9 * best, 9 * best + 9), 9 * i);
+  }
+  return colors;
+}
+/** The colors of a chart with n groups: as different from each other as they can be, also for people with red or green color
+ *  blindness, the first few most of all. Always the same for the same input. Takes a few hundredths of a second.
+ *  on: the background; every color then has a contrast of at least `contrast` (3) with it. avoid: colors already in use.
+ *  L, C: how light and how vivid they may be. The default for C, 0.17 to 0.34, is calm enough for large areas; a wider L, such as [0.2, 0.95], keeps the colors
+ *  a little further apart. */
+function chartColors(n, { on, contrast: least = 3, avoid = [], colorBlind = true, L, C = [squeezed(0.16), squeezed(0.44)], ...limits } = {}) {
+  if (!(n > 0)) return [];
+  const background = on === undefined ? null : asLab(on), random = seededRandom(7), candidates = [];
+  const readable = c => !background || contrast(c[0], background[0]) >= 1.02 * least;      // rounding to 8 bits can cost a little
+  L = lightnessRange(L ?? (background ? [0.2, 0.95] : [0.3, 0.86]));
+  C = range(C);
+  const pick = colorPicker({ L, C, ...limits, random });
+  for (let i = 0; i < 20000 && candidates.length < 800; i++) {
+    const color = pick();
+    if (readable(color)) candidates.push(color);
+  }
+  if (candidates.length < n) throw new RangeError('Evenlab: too few colors meet these limits');
+
+  const points = seenPoints(candidates, colorBlind), fixed = [...avoid.map(asLab), ...(background ? [background] : [])];
+  const fixedPoints = seenPoints(fixed, colorBlind), fullVision = colorBlind ? 1.6 : 1;
+  const rows = [];                                      // worked out when asked for: most candidates are never picked
+  const gapsOf = i => (rows[i] ??= distancesFrom(points, i, points, new Float32Array(candidates.length), fullVision));
+  const free = Float32Array.from(candidates, (_, i) => Math.min(...distancesFrom(points, i, fixedPoints, new Float32Array(fixed.length), fullVision)));
+  const picks = mostDistinct(n, gapsOf, free).map(i => candidates[i]);
+
+  // From the best of the candidates to the best there is
+  const { h = [0, 360], gamut = 'srgb' } = limits, inHues = hueCheck(h);
+  const allowed = c => inGamut(c, gamut, 0) && readable(c) && inHues(c);
+  const pointsOf = list => seenPoints(list, colorBlind), one = new Float64Array(1);
+  const roomTo = (p, i, q, count, skip) => {
+    let room = Infinity;
+    for (let j = 0; j < count; j++) if (j !== skip) room = Math.min(room, distancesFrom(p, i, q.subarray(9 * j), one, fullVision)[0]);
+    return room;
+  };
+  const roomAt = (p, i, q, skip) => Math.min(roomTo(p, i, q, n, skip), roomTo(p, i, fixedPoints, fixed.length, -1));
+  const colors = pullApart(picks, L, C, allowed, pointsOf, roomAt), points2 = pointsOf(colors);
+  const gaps2 = colors.map((_, i) => distancesFrom(points2, i, points2, new Float64Array(n), fullVision));
+  const free2 = colors.map((_, i) => roomTo(points2, i, fixedPoints, fixed.length, -1));
+  return mostDistinctFirst(colors.map((_, i) => i), i => gaps2[i], free2).map(i => colors[i]);
+}
+/** Whether a color has one of the hues `limit` allows, given as in randomColor(). */
+function hueCheck(limit) {
+  const [h0, h1] = range(limit), arc = h1 < h0 ? (h1 - h0) % 360 + 360 : h1 - h0;
+  if (arc >= 360) return () => true;
+  return color => ((labToLch(color)[2] - h0) % 360 + 360) % 360 <= arc + 1e-9;
+}
+
+// Machado, Oliveira & Fernandes (2009), severity 1, applied to linear sRGB
+const COLOR_BLINDNESS = {
+  protan: [[0.152286, 1.052583, -0.204868], [0.114503, 0.786281, 0.099216], [-0.003882, -0.048116, 1.051998]],
+  deutan: [[0.367322, 0.860646, -0.227968], [0.280085, 0.672501, 0.047413], [-0.011820, 0.042940, 0.968881]],
+  tritan: [[1.255528, -0.076749, -0.178779], [-0.078411, 0.930809, 0.147602], [0.004733, 0.691367, 0.303900]],
+};
+/** The color as it looks with full red ('protan'), green ('deutan') or blue ('tritan') color blindness. */
+function simulateColorBlindness(color, type = 'deutan', out) {
+  if (typeof type === 'number') return simulateColorBlindness(color);
+  const matrix = COLOR_BLINDNESS[type];
+  if (!matrix) throw new RangeError(`Evenlab: unknown type '${type}' (use 'protan', 'deutan' or 'tritan')`);
+  const seen = times(matrix, evenlabToLinearSrgb(color));
+  return linearSrgbToEvenlab(seen.map(v => clamp(v, 0, 1)), out);
+}
+
+// ---------------------------------------------------------------------------------------- shades
+/** The usual lightness levels of shades(). Any two levels at least 0.51 apart have a WCAG contrast of 4.5 or more, whatever the hue. */
+const SHADE_LEVELS = [0.97, 0.94, 0.87, 0.78, 0.68, 0.58, 0.48, 0.39, 0.3, 0.22, 0.13];
+const LEVEL_REACH = 4;          // so many levels away, a level no longer moves along
+/** The usual levels, moved so that `own` is one of them. Returns [levels, index of own].
+ *  The closest level moves to `own` and takes its neighbors along, less and less, so that no two get crowded. It is the next closest
+ *  if that would break a promise: white on 600, black on 500, and 700 on 100, 800 on 200, 900 on 300, 950 on 400. */
+function levelsWith(own) {
+  const readable = levels => {
+    const pairs = [[1, levels[6]], [levels[5], 0], ...[1, 2, 3, 4].map(i => [levels[i], levels[i + 6]])];
+    return pairs.every(([light, dark]) => contrast(light, dark) >= 4.55);                 // 4.5, with room for rounding to 8 bits
+  };
+  const closest = SHADE_LEVELS.map((_, k) => k).sort((i, j) => Math.abs(own - SHADE_LEVELS[i]) - Math.abs(own - SHADE_LEVELS[j]));
+  for (const k of closest) {
+    const levels = SHADE_LEVELS.map((L, i) => (i === k ? own : L + (own - SHADE_LEVELS[k]) * Math.max(0, 1 - Math.abs(i - k) / LEVEL_REACH)));
+    if (readable(levels)) return [levels, k];
+  }
+  throw new RangeError('Evenlab: no levels for this lightness');                          // cannot happen for a lightness in 0..1
+}
+/** Eleven shades of a color, light to dark (50, 100, 200 … 900, 950), keeping its hue and, where the gamut allows, its chroma. Returns
+ *  [L, a, b] arrays. The color itself is one of them, exactly; the levels near it move a little to make room. White is readable (4.5) on
+ *  600 and darker, black on 500 and lighter, and 700 on 100. shadeIndex() tells which one is the color itself.
+ *  levels: your own lightness levels instead, used as they are. shades(color, [...SHADE_LEVELS]) gives every color the same levels. */
+function shades(color, levels = SHADE_LEVELS, gamut = 'srgb') {
+  if (typeof levels === 'number') return shades(color);
+  const own = gamutMap(color, gamut), [ownL, ownC, h] = labToLch(own), c = opened(ownC);
+  const share = ownC < 1e-6 ? 0 : Math.min(1, c / mostOpen(ownL, h, gamut));       // of the most the gamut can show
+  const [wanted, ownIndex] = levels === SHADE_LEVELS ? levelsWith(ownL) : [levels, -1];
+  return wanted.map((L, i) => {
+    if (i === ownIndex) return [...own];
+    if (share === 0) return [L, 0, 0];
+    return gamutMap(lchToLab([L, squeezed(Math.min(c, share * mostOpen(L, h, gamut))), h]), gamut);
+  });
+}
+/** Where the color itself is among its shades(): 0 for 50, 6 for 600, 10 for 950. */
+const shadeIndex = color => levelsWith(gamutMap(color)[0])[1];
+/** Lightness of the gray that looks as bright as the color. Most vivid colors look brighter than their L (the Helmholtz–Kohlrausch
+ *  effect), above all red, purple and blue; yellow looks a little darker. No color of a screen comes out above white. Fitted to the
+ *  lightness people gave to colors in 54 conditions; the most vivid screen colors lean on a published model. */
+function perceivedBrightness(color) {
+  const [L, a, b] = asLab(color), C = Math.sqrt(a * a + b * b), k = BRIGHTNESS;
+  return L + (k.C * C + k.a * a + k.b * b + k.hue * (a * a - b * b) / Math.max(C, 1e-12)) * opening(C);
+}
+
+// ---------------------------------------------------------------------------------------- blending
+/** Blend; t = 0 gives p, t = 1 gives q. A straight line in [L, a, b]. */
+function mix(p, q, t, out) {
+  p = asLab(p);
+  q = asLab(q);
+  const u = 1 - t, L = u * p[0] + t * q[0], a = u * p[1] + t * q[1], b = u * p[2] + t * q[2];
+  out = target(out);
+  out[0] = L;
+  out[1] = a;
+  out[2] = b;
+  return out;
+}
+/** The way from p to q through the hues between them, at full chroma. A gray end takes the hue of the other. */
+function arcBetween(p, q) {
+  const [L0, C0, hueP] = labToLch(p), [L1, C1, hueQ] = labToLch(q), grayP = C0 < 1e-6, grayQ = C1 < 1e-6;
+  const start = grayP ? hueQ : hueP, turn = grayP || grayQ ? 0 : (hueQ - hueP + 540) % 360 - 180;        // the shorter way around
+  return t => lchToLab([L0 + (L1 - L0) * t, C0 + (C1 - C0) * t, start + turn * t]);
+}
+/** The way from p to q as a function of t. vivid: 0 is straight, 1 goes around, a number between is a bend between the two. */
+function pathBetween(p, q, vivid) {
+  if (!vivid) return t => mix(p, q, t);
+  const arc = arcBetween(p, q);
+  return vivid >= 1 ? arc : t => mix(mix(p, q, t), arc(t), vivid);
+}
+const PATH_STEPS = 64;          // steps measured on the way from one color to the next
+/** Evens out a way of several parts. colorAt(k, t) is the color at t in part k; the result takes t in 0..1 over all parts, and equal steps
+ *  in it are equally large by difference(). pin: every part gets the same share of t. */
+function evenly(parts, colorAt, difference, pin) {
+  // way[i]: how far one has come after i steps
+  const way = [0];
+  for (let k = 0; k < parts; k++) {
+    const start = way[way.length - 1], walked = [];
+    let length = 0, previous = colorAt(k, 0);
+    for (let i = 1; i <= PATH_STEPS; i++) {
+      const next = colorAt(k, i / PATH_STEPS);
+      length += difference(previous, next);
+      walked.push(length);
+      previous = next;
+    }
+    // Two equal colors in a row have no length: spread t evenly over them, on next to no way unless they are pinned.
+    const still = !(length > 1e-6), fraction = i => (still ? (i + 1) / PATH_STEPS : walked[i] / length);
+    const share = pin ? 1 : still ? 1e-6 : length;
+    for (let i = 0; i < PATH_STEPS; i++) way.push(start + fraction(i) * share);
+  }
+  return t => {
+    if (Number.isNaN(+t)) throw new TypeError(`Evenlab: expected a number from 0 to 1, got ${t}`);
+    const wanted = clamp(t, 0, 1) * way[way.length - 1];
+    let low = 0, high = way.length - 1;
+    while (high - low > 1) {
+      const middle = (low + high) >> 1;
+      if (way[middle] <= wanted) low = middle; else high = middle;
+    }
+    // The last steps have no length where a way ends in white, say, before it ends in t. Then this is the end.
+    const step = way[high] - way[low], position = (low + (step > 0 ? (wanted - way[low]) / step : 1)) / PATH_STEPS;
+    const k = Math.min(parts - 1, Math.floor(position));
+    return colorAt(k, position - k);
+  };
+}
+/** A smooth scale through two or more colors, as a function of t in 0..1, for charts, maps and animation: scale(['#123', '#fea'])(0.3).
+ *  Equal steps in t look equally large, whatever the colors. as: what to return, toHex by default; use c => c for Evenlab arrays.
+ *  pin: true keeps the given colors at equal distances in t, as the middle of a two-sided scale needs.
+ *  vivid: 0 blends straight, so opposite hues meet in gray; 1 goes through the hues between them and stays colorful. */
+function scale(colors, { pin = false, vivid = 0, gamut = 'srgb', as = toHex } = {}) {
+  if (colors.length < 2) throw new RangeError('Evenlab: a scale needs at least two colors');
+  const labs = colors.map(asLab), parts = labs.length - 1;
+  const paths = labs.slice(1).map((next, k) => pathBetween(labs[k], next, vivid));
+  const colorAt = (k, t) => {
+    const lab = paths[k](t);
+    return gamutMap(lab, gamut, lab);
+  };
+  const along = evenly(parts, colorAt, deltaE, pin);
+  return t => as(along(t));
+}
+/** n colors from p to q in steps that look equally large. Returns [L, a, b] arrays. vivid: see scale(). */
+function gradient(p, q, n, { vivid = 0, gamut = 'srgb' } = {}) {
+  const colorAt = scale([p, q], { vivid, gamut, as: lab => lab });
+  return Array.from({ length: n }, (_, i) => colorAt(n > 1 ? i / (n - 1) : 0));
+}
+
+// ---------------------------------------------------------------------------------------- CSS
+/** CSS text of a color: 'color(srgb …)', 'color(display-p3 …)', or for 'rec2020' 'color(xyz-d65 …)', because browsers
+ *  disagree on the rec2020 transfer curve. Colors outside the gamut are mapped into it. */
+function toCss(color, gamut = 'srgb') {
+  if (typeof gamut === 'number') return toCss(color);
+  const lab = gamutMap(color, gamut), text = values => values.map(v => +v.toFixed(5)).join(' ');
+  if (gamut === 'rec2020') return `color(xyz-d65 ${text(evenlabToXyz(lab))})`;
+  const rgb = evenlabToLinearRgb(lab, gamut).map(v => srgbEncode(clamp(v, 0, 1)));
+  return `color(${gamut === 'p3' ? 'display-p3' : 'srgb'} ${text(rgb)})`;
+}
+/** A see-through color [L, a, b, alpha] as it looks on black (0) or white (1). */
+function seenOn(background, color) {
+  const rgb = evenlabToSrgb(color).map(v => v * color[3] + background * (1 - color[3]));
+  return srgbToEvenlab(rgb);
+}
+/** deltaE() for colors with alpha: the average of what it is on black and on white. */
+function deltaESeen(p, q) {
+  if (p[3] === 1 && q[3] === 1) return deltaE(p, q);
+  return (deltaE(seenOn(0, p), seenOn(0, q)) + deltaE(seenOn(1, p), seenOn(1, q))) / 2;
+}
+/** Like scale(), but for colors with alpha: a function of t that gives [L, a, b, alpha]. As in CSS, a color counts for less the more
+ *  see-through it is, so that a fade to 'transparent' keeps its color. */
+function scaleWithAlpha(colors, { pin, vivid }) {
+  if (colors.length < 2) throw new RangeError('Evenlab: a gradient needs at least two colors');
+  const alphas = colors.map(alphaOf), labs = colors.map(color => (typeof color === 'string' ? parse(color) : asLab(color)));
+  const paths = labs.slice(1).map((next, k) => {
+    const p = alphas[k] > 0 ? labs[k] : next, q = alphas[k + 1] > 0 ? next : labs[k];    // an invisible end takes the color of the other
+    return pathBetween(p, q, vivid);
+  });
+  const colorAt = (k, t) => {
+    const from = alphas[k], to = alphas[k + 1], alpha = from + (to - from) * t;
+    const lab = gamutMap(paths[k](from === to || alpha === 0 ? t : t * to / alpha));
+    return [lab[0], lab[1], lab[2], alpha];
+  };
+  return evenly(labs.length - 1, colorAt, deltaESeen, pin);
+}
+/** A CSS linear-gradient() through two or more colors in steps that look equally large, in any browser. Places as few stops as keep
+ *  the browser's own blending between them within about `error` deltaE of the true color. cssGradient(p, q) or cssGradient([p, q, r]).
+ *  Colors may be see-through: '#ff000080', 'transparent'.
+ *  vivid: 1 goes through the hues between the colors instead of straight across; see scale(). */
+function cssGradient(p, q, options) {
+  const isList = Array.isArray(p) && typeof p[0] !== 'number';
+  const { direction = 'to right', error = 1, pin = false, vivid = 0 } = (isList ? q : options) ?? {};
+  const colorAt = scaleWithAlpha(isList ? p : [p, q], { pin, vivid });
+  const premultiplied = color => [...evenlabToSrgb(color).map(v => v * color[3]), color[3]];
+  /** Largest difference between the true colors from t0 to t1 and what a browser shows there: a straight blend in premultiplied sRGB. */
+  const worstError = (t0, t1) => {
+    const start = premultiplied(colorAt(t0)), end = premultiplied(colorAt(t1));
+    let worst = 0;
+    for (let k = 1; k < 8; k++) {
+      const [r, g, b, alpha] = start.map((v, i) => v + (end[i] - v) * k / 8), solid = alpha || 1;
+      const shown = [...srgbToEvenlab([r / solid, g / solid, b / solid]), alpha];
+      worst = Math.max(worst, deltaESeen(shown, colorAt(t0 + (t1 - t0) * k / 8)));
+    }
+    return worst;
+  };
+  const stops = [0];
+  const addStops = (t0, t1, depth) => {                 // up to t1, halving until the error is small enough
+    if (depth === 8 || worstError(t0, t1) <= error) { stops.push(t1); return; }
+    const middle = (t0 + t1) / 2;
+    addStops(t0, middle, depth + 1);
+    addStops(middle, t1, depth + 1);
+  };
+  addStops(0, 1, 0);
+  const text = stops.map(t => {
+    const color = colorAt(t), code = Math.round(255 * color[3]);
+    return toHex(color) + (code < 255 ? HEX2[code] : '') + (t > 0 && t < 1 ? ` ${+(100 * t).toFixed(2)}%` : '');
+  });
+  return `linear-gradient(${direction}, ${text.join(', ')})`;
+}
+
+// ---------------------------------------------------------------------------------------- contrast
+const ratioOf = (y1, y2) => (Math.max(y1, y2) + 0.05) / (Math.min(y1, y2) + 0.05);        // WCAG 2
+/** WCAG 2 contrast ratio between two colors, or two lightness values. Depends on L only, because L fixes luminance. */
+function contrast(p, q) {
+  const light = v => luminance(typeof v === 'number' ? v : asLab(v)[0]);
+  return ratioOf(light(p), light(q));
+}
+/** Lightness that gives the WCAG contrast `ratio` against lightness `against`. lighter = true / false picks the side;
+ *  undefined picks the darker side if it exists, else the lighter. Returns NaN if no such lightness exists. */
+function lightnessForContrast(ratio, against, lighter) {
+  const y = luminance(against) + 0.05, above = ratio * y - 0.05, below = y / ratio - 0.05;
+  const up = above <= 1 ? lstar(above) : NaN, down = below >= 0 ? lstar(below) : NaN;
+  if (lighter === true) return up;
+  if (lighter === false || below >= 0) return down;
+  return up;
+}
+
+/** Luminance of a hex color as WCAG defines it, with its own rounded weights. */
+function wcagLuminance(hex) {
+  const n = hexNumber(hex);
+  return 0.2126 * LIGHT_OF_CODE[n >> 16] + 0.7152 * LIGHT_OF_CODE[n >> 8 & 255] + 0.0722 * LIGHT_OF_CODE[n & 255];
+}
+/** Hex color of chroma C (reduced if sRGB cannot show it) and hue h whose contrast against `against` (a color or a
+ *  lightness) is at least `ratio` after rounding to 8 bits, measured as WCAG defines it. `lighter` as in
+ *  lightnessForContrast(). Returns null if there is no such color. */
+function hexForContrast(ratio, against, C, h, lighter) {
+  const y = typeof against === 'number' ? luminance(against) : wcagLuminance(toHex(against));
+  const start = lightnessForContrast(ratio, lstar(y), lighter);
+  if (Number.isNaN(start)) return null;
+  const away = start > lstar(y) ? 1 : -1;               // rounding can cost a little contrast: go on in small steps until it is enough
+  for (let i = 0; ; i++) {
+    const L = clamp(start + away * i * 0.0005, 0, 1), hex = toHex(lchToLab([L, Math.min(C, maxChroma(L, h)), h]));
+    if (ratioOf(wcagLuminance(hex), y) >= ratio) return hex;
+    if (L === (away > 0 ? 1 : 0)) return null;
+  }
+}
+/** '#ffffff' or '#000000', whichever reads better on the color. The WCAG contrast is always 4.5 or more. */
+function textOn(color) {
+  const y = wcagLuminance(toHex(color));
+  return ratioOf(1, y) >= ratioOf(y, 0) ? '#ffffff' : '#000000';
+}
+
+// ---------------------------------------------------------------------------------------- differences
+/** Plain Euclidean distance × 100. */
+function deltaEEuclid(p, q) {
+  p = asLab(p);
+  q = asLab(q);
+  const dL = p[0] - q[0], da = p[1] - q[1], db = p[2] - q[2];
+  return 100 * Math.sqrt(dL * dL + da * da + db * db);
+}
+/** Plain distance before strong chroma is squeezed: vivid colors count for more. */
+function openDistance(p, q) {
+  const kp = opening(Math.sqrt(p[1] * p[1] + p[2] * p[2])), kq = opening(Math.sqrt(q[1] * q[1] + q[2] * q[2]));
+  const dL = p[0] - q[0], da = p[1] * kp - q[1] * kq, db = p[2] * kp - q[2] * kq;
+  return 100 * Math.sqrt(dL * dL + da * da + db * db);
+}
+/** deltaE() before its scale is set right: larger for what looks more different, and nothing else. Enough to find the closest color. */
+function rankedDifference(p, q) {
+  // this formula was fitted to open chroma
+  const kp = opening(Math.sqrt(p[1] * p[1] + p[2] * p[2])), kq = opening(Math.sqrt(q[1] * q[1] + q[2] * q[2]));
+  const p1 = p[1] * kp, p2 = p[2] * kp, q1 = q[1] * kq, q2 = q[2] * kq;
+  const dL = p[0] - q[0], da = p1 - q1, db = p2 - q2, ab2 = da * da + db * db;
+
+  // the difference split into chroma and hue, in a plane stretched a little along a
+  const pa = p1 * DE.a, pb = p2 / DE.a, qa = q1 * DE.a, qb = q2 / DE.a;
+  const Cp = Math.sqrt(pa * pa + pb * pb), Cq = Math.sqrt(qa * qa + qb * qb), C = 0.5 * (Cp + Cq);
+  const dC = Cp - Cq, dH2 = Math.max(0, (pa - qa) * (pa - qa) + (pb - qb) * (pb - qb) - dC * dC);
+
+  // sine of the hue between the two, and sine of twice that hue; near gray, hue stops counting
+  const x = pa + qa, y = pb + qb, length = Math.sqrt(x * x + y * y) + 1e-9;
+  const sin = y / length, sin2 = 2 * x * y / (length * length), colorful = C / (C + 0.05);
+
+  const fromMiddle = p[0] + q[0] - 1, fade = cbrt(1 + DE.Ck * C);
+  const weightL = 1 / (1 + DE.Lk * fromMiddle * fromMiddle);
+  const weightC = DE.C * (1 + colorful * DE.Cs * sin2) / (fade * Math.sqrt(Math.sqrt(fade)));                // fade^(5/4): power 5/12
+  const weightH = DE.H * (1 + colorful * (DE.Hs * sin + DE.Hd * sin2)) / cbrt(1 + DE.Hk * C);
+  const near = Math.sqrt(weightL * weightL * dL * dL + weightC * weightC * dC * dC + weightH * weightH * dH2);
+
+  const growth = 1 + DE.fk * C, far = DE.far * Math.sqrt(dL * dL + growth * growth * ab2);
+  const closeness = 1 / (1 + Math.sqrt(dL * dL + ab2) / DE.near);
+  return closeness * near + (1 - closeness) * far;
+}
+// x^0.7, the same way as power24(): a table and a short polynomial. 32 steps to each doubling, from 2^-20 to 2^9; relative error below 1e-12.
+const SEVENTHS = new Float64Array(2 * 29 * 32);         // pairs: middle^0.7, 1 / middle
+for (let i = 0; i < SEVENTHS.length; i += 2) {
+  const middle = 2 ** ((i >> 6) - 20) * (1 + (i / 2 % 32 + 0.5) / 32);
+  SEVENTHS[i] = Math.pow(middle, DE.power);
+  SEVENTHS[i + 1] = 1 / middle;
+}
+function power07(x) {
+  FLOAT[0] = x;
+  const i = ((BITS[0] >> 18) - (107 << 5)) * 2;         // the exponent and the first five digits of the float
+  if (!(i >= 0 && i < SEVENTHS.length)) return Math.pow(x, DE.power);
+  const e = x * SEVENTHS[i + 1] - 1;
+  return SEVENTHS[i] * (1 + e * (0.7 - e * (0.105 - e * (0.0455 - e * (0.0261625 - e * 0.01726725)))));
+}
+/** How different two colors look. 1 is a barely visible step: one unit of L* at middle gray, close to one unit of CIEDE2000. White against
+ *  black is 25.
+ *  Close colors are judged by local sensitivity, which drops as chroma grows and shifts with hue. Far ones are judged by open distance. The
+ *  second takes over gradually: at a distance of DE.near they count the same. The result says which step in lightness at middle gray looks as
+ *  large, and that step to the power 0.7 is the number, because people count each further unit of a difference for less. Moving away from
+ *  a color always makes it grow. */
+function deltaE(p, q) {
+  const size = rankedDifference(asLab(p), asLab(q)), { near, far } = DE;
+  // a gray step d has size = d·(near + far·d) / (near + d). Solved for d, in the form that loses no digits
+  const u = size - near, root = Math.sqrt(u * u + 4 * far * near * size);
+  const step = u > 0 ? (u + root) / (2 * far) : 2 * near * size / (root - u);
+  return power07(100 * step);
+}
+
+/** How the weight of chroma changes with hue in labToUniform(). C is the length of (x, y), above 0. */
+const hueWeight = (x, y, C) => 1 + (UNIFORM.h1 * y + 2 * UNIFORM.h2 * x * y / C) / C;
+/** A color -> three numbers in which plain straight-line distance says how different two colors look; 1 is about a barely visible step.
+ *  For code that can only use plain distance: nearest-color search, clustering, palettes from photos, training a model. For two single
+ *  colors deltaE() is a little more accurate. Black is [0, 0, 0], grays keep the last two at 0, white is [117, 0, 0]. */
+function labToUniform(color, out) {
+  const { L, s, a, C: weight, k, p } = UNIFORM, lab = asLab(color);
+  const open = opening(Math.sqrt(lab[1] * lab[1] + lab[2] * lab[2])), x = lab[1] * open * a, y = lab[2] * open / a, C = Math.sqrt(x * x + y * y);
+  const length = weight / (k * p) * (Math.pow(1 + k * C, p) - 1), grow = C > 0 ? length * hueWeight(x, y, C) / C : 0;
+  const lightness = L / s * (Math.atan(s * (lab[0] - 0.5)) + Math.atan(s / 2));
+  out = target(out);
+  out[0] = lightness;
+  out[1] = x * grow;
+  out[2] = y * grow;
+  return out;
+}
+/** Back from labToUniform() to [L, a, b]. */
+function uniformToLab(uniform, out) {
+  const { L, s, a, C: weight, k, p } = UNIFORM, x = uniform[1], y = uniform[2], length = Math.sqrt(x * x + y * y);
+  const C = length > 0 ? (Math.pow(1 + length * k * p / (weight * hueWeight(x, y, length)), 1 / p) - 1) / k : 0;
+  const shrink = length > 0 ? C / length : 0, lightness = 0.5 + Math.tan(uniform[0] * s / L - Math.atan(s / 2)) / s;
+  const openA = x * shrink / a, openB = y * shrink * a, close = GAIN / (1 + SQUEEZE * Math.sqrt(openA * openA + openB * openB));
+  out = target(out);
+  out[0] = lightness;
+  out[1] = openA * close;
+  out[2] = openB * close;
+  return out;
+}
+
+window.Evenlab = { VERSION, srgbToEvenlab, evenlabToSrgb, xyzToEvenlab, evenlabToXyz, fromHex, toHex, parse, labToLch, lchToLab, gamutMap, maxChroma, shades, mix, spreadColors, simulateColorBlindness, deltaE };
+})();
 </script>
 <script type="text/babel">
         (async () => {
@@ -23262,6 +24581,18 @@ SOFTWARE.
                 word: "Word",
                 mixModeLch: "LCH",
                 mixModeLab: "Lab",
+                mixModeEvenlab: "EvenLab",
+                mixModeEvenlch: "EvenLCH",
+                logarithmicAdjective: "Logarithmic",
+                parabolicAdjective: "Parabolic",
+                quadraticAdjective: "Quadratic",
+                percentageNoun: "Percentage",
+                colorVisionNoun: "Color vision",
+                visionNormal: "Normal",
+                visionProtan: "Protanopia",
+                visionDeutan: "Deuteranopia",
+                visionTritan: "Tritanopia",
+                visionClash: "Hard to tell apart",
                 mixModeHsl: "HSL",
                 canvas: "Canvas",
                 fxArcs: "Truchet arcs",
@@ -28190,6 +29521,18 @@ SOFTWARE.
                 word: "מילה",
                 mixModeLch: "LCH",
                 mixModeLab: "Lab",
+                mixModeEvenlab: "EvenLab",
+                mixModeEvenlch: "EvenLCH",
+                logarithmicAdjective: "לוגריתמי",
+                parabolicAdjective: "פרבולי",
+                quadraticAdjective: "ריבועי",
+                percentageNoun: "אחוזים",
+                colorVisionNoun: "ראיית צבעים",
+                visionNormal: "רגילה",
+                visionProtan: "פרוטנופיה",
+                visionDeutan: "דאוטרנופיה",
+                visionTritan: "טריטנופיה",
+                visionClash: "קשה להבדיל",
                 mixModeHsl: "HSL",
                 canvas: "קנבס",
                 fxArcs: "קשתות טרושה",
@@ -33116,6 +34459,18 @@ SOFTWARE.
                 word: "Parola",
                 mixModeLch: "LCH",
                 mixModeLab: "Lab",
+                mixModeEvenlab: "EvenLab",
+                mixModeEvenlch: "EvenLCH",
+                logarithmicAdjective: "Logaritmica",
+                parabolicAdjective: "Parabolica",
+                quadraticAdjective: "Quadratica",
+                percentageNoun: "Percentuale",
+                colorVisionNoun: "Visione dei colori",
+                visionNormal: "Normale",
+                visionProtan: "Protanopia",
+                visionDeutan: "Deuteranopia",
+                visionTritan: "Tritanopia",
+                visionClash: "Difficili da distinguere",
                 mixModeHsl: "HSL",
                 canvas: "Area di disegno",
                 fxArcs: "Archi di Truchet",
@@ -38046,6 +39401,18 @@ SOFTWARE.
                 word: "Palabra",
                 mixModeLch: "LCH",
                 mixModeLab: "Lab",
+                mixModeEvenlab: "EvenLab",
+                mixModeEvenlch: "EvenLCH",
+                logarithmicAdjective: "Logarítmico",
+                parabolicAdjective: "Parabólico",
+                quadraticAdjective: "Cuadrático",
+                percentageNoun: "Porcentaje",
+                colorVisionNoun: "Visión del color",
+                visionNormal: "Normal",
+                visionProtan: "Protanopia",
+                visionDeutan: "Deuteranopia",
+                visionTritan: "Tritanopia",
+                visionClash: "Difíciles de distinguir",
                 mixModeHsl: "HSL",
                 canvas: "Lienzo",
                 fxArcs: "Arcos de Truchet",
@@ -42974,6 +44341,18 @@ SOFTWARE.
                 word: "単語",
                 mixModeLch: "LCH",
                 mixModeLab: "Lab",
+                mixModeEvenlab: "EvenLab",
+                mixModeEvenlch: "EvenLCH",
+                logarithmicAdjective: "対数",
+                parabolicAdjective: "放物線",
+                quadraticAdjective: "二次",
+                percentageNoun: "パーセント",
+                colorVisionNoun: "色覚",
+                visionNormal: "一般型",
+                visionProtan: "1型2色覚",
+                visionDeutan: "2型2色覚",
+                visionTritan: "3型2色覚",
+                visionClash: "見分けにくい色",
                 mixModeHsl: "HSL",
                 canvas: "キャンバス",
                 fxArcs: "Truchetの円弧",
@@ -47902,6 +49281,18 @@ SOFTWARE.
                 word: "Wort",
                 mixModeLch: "LCH",
                 mixModeLab: "Lab",
+                mixModeEvenlab: "EvenLab",
+                mixModeEvenlch: "EvenLCH",
+                logarithmicAdjective: "Logarithmisch",
+                parabolicAdjective: "Parabolisch",
+                quadraticAdjective: "Quadratisch",
+                percentageNoun: "Prozentsatz",
+                colorVisionNoun: "Farbsehen",
+                visionNormal: "Normal",
+                visionProtan: "Protanopie",
+                visionDeutan: "Deuteranopie",
+                visionTritan: "Tritanopie",
+                visionClash: "Schwer zu unterscheiden",
                 mixModeHsl: "HSL",
                 canvas: "Zeichenfläche",
                 fxArcs: "Truchet-Bögen",
@@ -51218,6 +52609,18 @@ SOFTWARE.
                 .kv-fl-label.kv-fl-label { background: transparent; isolation: isolate; transition: color .24s ease, transform .3s, top .3s; }
                 .kv-fl-label::before { content: ""; position: absolute; inset: 0; z-index: -1; border-radius: 6px 6px 0 0; opacity: 0; transition: opacity .24s ease; background: linear-gradient(to bottom, var(--kv-label-area, #0c0c0c) 0, var(--kv-label-area, #0c0c0c) 66%, var(--kv-label, #0a0a0a) 66%, var(--kv-label, #0a0a0a) 100%); }
                 .kv-fl-input:not(:placeholder-shown) ~ .kv-fl-label::before, .kv-fl-input:focus ~ .kv-fl-label::before { opacity: 1; }
+                /* Palette and Mix tabs: two columns only when each can be at least 376px wide (measured on the panel, not the window) */
+                .kv-cq { container-type: inline-size; }
+                .kv-two { display: flex; flex-direction: column; gap: 24px; }
+                .kv-two__side > * + * { margin-top: 24px; }
+                .kv-pair { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
+                @container (min-width: 768px) { .kv-pair { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+                @container (min-width: 776px) {
+                    .kv-two { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+                    .kv-two { align-items: start; }
+                    .kv-two__pick { position: sticky; min-width: 0; }
+                    .kv-two__side { min-width: 0; }
+                }
                 /* ---------- Color palette (family swatches, shades of the active family, variation strip, hex tip) ---------- */
                 /* every colour rectangle: the colour area is 24px high (1:1) or 28px high (2:1 and wider) plus the 1px outline on each side, so 26px / 30px in total. Width is 24px when square, free when wide. */
                 :where(.kv-sw) { border-color: var(--kv-border-2, #2a2a2a); }
@@ -51650,10 +53053,166 @@ SOFTWARE.
         // The color itself sits in the middle, unless it is so dark (or so light) that one side runs out of different shades: no hex value is ever repeated, and the other side gets the stripes that are left over.
         const KV_VAR_N = 15;
         const KV_PRESET_COLORS = ['#00A2FA', '#A020F0', '#2CADF6', '#6366F1', '#D946EF', '#F97316', '#FBBF24', '#A3E635', '#22C55E', '#EF4444'];
-        const kvVariations = (hex, n = KV_VAR_N) => {
+        // ---- Evenlab / EvenLCh and mode-aware color math. Stored colors are still sRGB HEX. ----
+        const KvEv = window.Evenlab;
+        const kvIsEven = (m) => m === 'evenlab' || m === 'evenlch';
+        const kvHex6 = (c) => chroma(c).hex('rgb');
+        const kvEvLab = (c) => KvEv.fromHex(kvHex6(c));
+        const kvEvLch = (c) => KvEv.labToLch(kvEvLab(c));
+        const kvEvLabHex = (lab) => KvEv.toHex(lab);                       // out-of-sRGB colors are gamut mapped at the same lightness
+        const kvEvLchHex = (L, C, h) => KvEv.toHex(KvEv.lchToLab([L, C, h]));
+        // Two colors in EvenLCh: the shorter way around the hue circle; a gray end takes the hue of the other end
+        const kvEvLchPair = (c1, c2) => {
+            const p = kvEvLch(c1), q = kvEvLch(c2), grayP = p[1] < 0.001, grayQ = q[1] < 0.001;
+            return { p, q, h0: grayP ? q[2] : p[2], dh: grayP || grayQ ? 0 : ((q[2] - p[2] + 540) % 360) - 180 };
+        };
+        const KV_MIX_BASIC = ['rgb', 'lch', 'lab', 'hsl'], KV_MIX_CURVES = ['log', 'parabolic', 'quadratic'];
+        const KV_MIX_IDS = [...KV_MIX_BASIC, 'evenlab', 'evenlch', ...KV_MIX_CURVES];
+        // Logarithmic, parabolic and quadratic blends of one channel on a 0..255 scale. The sign is kept, so a/b stay symmetric and grays stay gray.
+        const kvBlendCurve = (mode, x, y, t, aperture) => {
+            if (mode === 'quadratic') { const mid = (x + y) * aperture; return (1 - t) * (1 - t) * x + 2 * (1 - t) * t * mid + t * t * y; }
+            const log = mode === 'log';
+            const f = (v) => Math.sign(v) * (log ? Math.log1p(Math.abs(v)) : Math.sqrt(Math.abs(v)));
+            const v = f(x) * (1 - t) + f(y) * t;
+            return Math.sign(v) * (log ? Math.expm1(Math.abs(v)) : v * v);
+        };
+        // One blended color. `even` is '' or the Evenlab space the curve modes must work in.
+        const kvBlend = (c1, c2, t, mode, aperture = 0.5, even = '') => {
+            if (KV_MIX_CURVES.includes(mode)) {
+                if (even === 'evenlab') { const p = kvEvLab(c1), q = kvEvLab(c2); return kvEvLabHex(p.map((v, i) => kvBlendCurve(mode, v * 255, q[i] * 255, t, aperture) / 255)); }
+                if (even === 'evenlch') {
+                    const { p, q, h0, dh } = kvEvLchPair(c1, c2);
+                    const L = kvBlendCurve(mode, p[0] * 255, q[0] * 255, t, aperture) / 255, C = kvBlendCurve(mode, p[1] * 510, q[1] * 510, t, aperture) / 510;
+                    return kvEvLchHex(Math.min(1, Math.max(0, L)), Math.max(0, C), h0 + dh * t);
+                }
+                const p = chroma(c1).rgb(false), q = chroma(c2).rgb(false);
+                const [r, g, b] = p.map((v, i) => Math.min(255, Math.max(0, kvBlendCurve(mode, v, q[i], t, aperture))));
+                return chroma.rgb(r, g, b).hex('rgb');
+            }
+            if (mode === 'evenlab') return kvEvLabHex(KvEv.mix(kvEvLab(c1), kvEvLab(c2), t));
+            if (mode === 'evenlch') { const { p, q, h0, dh } = kvEvLchPair(c1, c2); return kvEvLchHex(p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t, h0 + dh * t); }
+            return chroma.scale([c1, c2]).mode(mode)(t).hex('rgb');
+        };
+        // OKLCH color with chroma reduced until sRGB can show it
+        const kvOkHex = (L, C, h) => {
+            let c = chroma.oklch(L, C, h);
+            if (c.clipped()) { let lo = 0, hi = C; for (let i = 0; i < 18; i++) { const m = (lo + hi) / 2; if (chroma.oklch(L, m, h).clipped()) hi = m; else lo = m; } c = chroma.oklch(L, lo, h); }
+            return c.hex('rgb');
+        };
+        // Hue rotation inside the color mode of the picker ('' / hex / rgb have no hue of their own and use HSL)
+        const kvRotate = (space, hex, degrees) => {
+            const turn = (h) => ((((Number.isFinite(h) ? h : 0) + degrees) % 360) + 360) % 360;
+            if (kvIsEven(space)) { const [L, C, h] = kvEvLch(hex); return kvEvLchHex(L, C, turn(h)); }
+            if (space === 'hsv') { const [h, s, v] = chroma(hex).hsv(); return chroma.hsv(turn(h), s || 0, v).hex(); }
+            if (space === 'oklch' || space === 'oklab') { const [L, C, h] = chroma(hex).oklch(); return kvOkHex(L, C || 0, turn(h)); }
+            if (space === 'cmyk') {                                          // turn the hue of the C, M, Y inks and keep K
+                const [c, m, y, k] = chroma(hex).cmyk(), [h, s, l] = chroma.rgb(255 * (1 - c), 255 * (1 - m), 255 * (1 - y)).hsl();
+                const [r, g, b] = chroma.hsl(turn(h), s || 0, l).rgb(false);
+                return chroma.cmyk(1 - r / 255, 1 - g / 255, 1 - b / 255, k).hex();
+            }
+            const [h, s, l] = chroma(hex).hsl(); return chroma.hsl(turn(h), s, l).hex();
+        };
+        // Five lightness levels, dark to light, one of them exactly the base color's
+        const kvLevels = (L) => {
+            let lo = Math.max(0.15, L - 0.34), hi = Math.min(0.96, L + 0.34);
+            if (hi - lo < 0.5) { if (L > 0.5) lo = hi - 0.5; else hi = lo + 0.5; }
+            lo = Math.min(lo, L); hi = Math.max(hi, L);
+            const levels = [0, 1, 2, 3, 4].map(i => lo + (hi - lo) * i / 4);
+            const at = levels.reduce((best, v, i) => (Math.abs(v - L) < Math.abs(levels[best] - L) ? i : best), 0);
+            levels[at] = L;
+            return { levels, at };
+        };
+        // Monochromatic ramp, derived in the color mode of the picker
+        const kvMono = (space, base) => {
+            const c = chroma(base), own = c.hex('rgb');
+            const ramp = (L, make) => { const { levels, at } = kvLevels(L); return levels.map((v, i) => (i === at ? own : make(v, i))); };
+            const towards = (lab, v) => { const end = v < lab[0] ? 0 : 1; return { end, t: (v - lab[0]) / ((end - lab[0]) || 1) }; };
+            if (space === 'evenlch') {                                       // constant perceived hue, same share of the displayable chroma
+                const lab = kvEvLab(own), { levels, at } = kvLevels(lab[0]);
+                return KvEv.shades(lab, levels).map((x, i) => (i === at ? own : KvEv.toHex(x)));
+            }
+            if (space === 'evenlab') { const lab = kvEvLab(own); return ramp(lab[0], v => { const { end, t } = towards(lab, v); return kvEvLabHex(KvEv.mix(lab, [end, 0, 0], t)); }); }
+            if (space === 'oklch') { const [L, C, h] = c.oklch(); return ramp(L, v => kvOkHex(v, C || 0, h || 0)); }
+            if (space === 'oklab') { const lab = c.oklab(); return ramp(lab[0], v => { const { end, t } = towards(lab, v); return chroma.oklab(v, lab[1] * (1 - t), lab[2] * (1 - t)).hex(); }); }
+            if (space === 'hsl') { const [h, s, l] = c.hsl(); return ramp(l, v => chroma.hsl(h || 0, s, v).hex()); }
+            if (space === 'hsv') {
+                const [h0, s, v] = c.hsv(), h = h0 || 0, sat = s || 0;
+                return [chroma.hsv(h, sat, v * 0.45).hex(), chroma.hsv(h, sat, v * 0.72).hex(), own, chroma.hsv(h, sat * 0.62, v + (1 - v) * 0.38).hex(), chroma.hsv(h, sat * 0.3, v + (1 - v) * 0.7).hex()];
+            }
+            if (space === 'cmyk') {
+                const [cy, m, y, k] = c.cmyk(), shade = (f) => chroma.cmyk(cy, m, y, k + (1 - k) * f).hex(), tint = (f) => chroma.cmyk(cy * f, m * f, y * f, k * f).hex();
+                return [shade(0.6), shade(0.3), own, tint(0.65), tint(0.35)];
+            }
+            if (space === 'rgb') return chroma.scale([chroma.mix(c, '#000000', 0.6, 'rgb'), c, chroma.mix(c, '#ffffff', 0.6, 'rgb')]).mode('rgb').colors(5);
+            return chroma.scale([c.darken(2), base, c.brighten(2)]).mode('lch').colors(5);      // HEX (default): unchanged behavior
+        };
+        // Copies the shown steps as a CSS gradient
+        const KvCopyGradient = ({ colors }) => {
+            const { t } = useLanguage();
+            const [copied, setCopied] = useState(false);
+            if (colors.length < 2) return null;
+            const gradient = 'linear-gradient(to right, ' + colors.map(kvHex6).join(', ') + ')';
+            const copy = () => { try { const p = navigator.clipboard.writeText('background: ' + gradient + ';'); if (p && p.then) p.then(() => { setCopied(true); setTimeout(() => setCopied(false), 1400); }, () => {}); } catch (err) { /* clipboard unavailable */ } };
+            return (
+                <div className="space-y-2">
+                    <div className="h-8 rounded-lg border border-white/10" style={{ background: gradient }} />
+                    <button type="button" onClick={copy} className="w-full py-2 rounded-lg bg-white/10 text-white text-xs font-semibold hover:bg-white/20 transition-colors">{copied ? (t('copiedAdjective') || 'Copied') : (t('copyCss') || 'Copy CSS')}</button>
+                </div>
+            );
+        };
+        // Shows the palette as color-blind viewers see it and lists the pairs that look nearly the same. Preview only.
+        const KV_VISION_LIMIT = 6;          // Evenlab deltaE, where 1 is a barely visible step
+        const KvVisionCheck = ({ colors }) => {
+            const { t, dir } = useLanguage();
+            const [vision, setVision] = useState('');
+            const list = [...new Set(colors.filter(c => chroma.valid(c)).map(kvHex6))].slice(0, 24);
+            const seen = list.map(c => { const lab = KvEv.fromHex(c); return vision ? KvEv.simulateColorBlindness(lab, vision) : lab; });
+            const clashes = [];
+            for (let i = 0; i < list.length; i++) for (let j = i + 1; j < list.length; j++) if (KvEv.deltaE(seen[i], seen[j]) < KV_VISION_LIMIT) clashes.push([i, j]);
+            const chips = (indexes) => indexes.map(i => <span key={i} title={list[i].toUpperCase()} className="flex-1 min-w-[20px] h-7 rounded border border-white/10" style={{ background: KvEv.toHex(seen[i]) }} />);
+            return (
+                <div className="space-y-3 pt-4 border-t border-white/10" dir={dir}>
+                    <StaticSelect label={t('colorVisionNoun') || 'Color vision'} selectedValue={vision} onChange={setVision}
+                        options={[{ value: '', label: t('visionNormal') || 'Normal' }, { value: 'protan', label: t('visionProtan') || 'Protanopia' }, { value: 'deutan', label: t('visionDeutan') || 'Deuteranopia' }, { value: 'tritan', label: t('visionTritan') || 'Tritanopia' }]} />
+                    <div className="flex flex-wrap gap-1">{chips(list.map((_, i) => i))}</div>
+                    {clashes.length > 0 && <div className="space-y-1">
+                        <p className="text-[11px] text-gray-400">{t('visionClash') || 'Hard to tell apart'} ({clashes.length})</p>
+                        {clashes.slice(0, 4).map(([i, j]) => <div key={i + '-' + j} className="flex gap-1">{chips([i, j])}</div>)}
+                    </div>}
+                </div>
+            );
+        };
+        // Picker column of the two-column Palette layout. If it is taller than the tab, it scrolls until its bottom shows, then stays.
+        const KvStickyColumn = ({ children }) => {
+            const ref = React.useRef(null);
+            const [top, setTop] = React.useState(0);
+            React.useLayoutEffect(() => {
+                const el = ref.current, view = el && el.closest('[data-kv-tab-scroll]');
+                if (!view) return undefined;
+                const update = () => setTop(Math.min(0, view.clientHeight - 48 - el.offsetHeight));       // 48: the tab's top and bottom padding
+                update();
+                const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(update) : null;
+                if (observer) { observer.observe(el); observer.observe(view); }
+                window.addEventListener('resize', update);
+                return () => { if (observer) observer.disconnect(); window.removeEventListener('resize', update); };
+            }, []);
+            return <div ref={ref} className="kv-two__pick" style={{ top }}>{children}</div>;
+        };
+        // Steps | Percentage switch of the Mix and Brightness tabs
+        const KvUnitToggle = ({ value, onChange }) => {
+            const { t } = useLanguage();
+            return (
+                <div className="flex bg-black/50 rounded-lg border border-white/10 p-1 gap-1">
+                    {[['steps', t('steps') || 'Steps'], ['percent', t('percentageNoun') || 'Percentage']].map(([id, label]) => (
+                        <button key={id} type="button" aria-pressed={value === id} onClick={() => onChange(id)} className={'flex-1 min-w-0 px-2 py-2 text-xs rounded transition-colors break-words ' + (value === id ? 'bg-accent text-black font-semibold' : 'text-gray-300 hover:bg-white/10')}>{label}</button>
+                    ))}
+                </div>
+            );
+        };
+        const kvVariations = (hex, n = KV_VAR_N, space = '') => {
             let c; try { c = chroma(hex); } catch (err) { c = chroma('#000000'); }
             const base = c.hex('rgb').toLowerCase(), MAXA = 0.88, FINE = 240, rest = n - 1;
-            const mixAt = (to, a) => chroma.mix(c, to, a, 'rgb').hex('rgb').toLowerCase();
+            const mixAt = (to, a) => (kvIsEven(space) ? kvBlend(base, to, a, space) : chroma.mix(c, to, a, 'rgb').hex('rgb')).toLowerCase();
             // every distinct shade the ramp towards black / white can produce: a color close to black (or white) runs out of shades on that side, and 8-bit channels then repeat the same hex
             const ramp = (to) => { const seen = new Set([base]), list = []; for (let j = 1; j <= FINE; j++) { const h = mixAt(to, MAXA * j / FINE); if (!seen.has(h)) { seen.add(h); list.push(h); } } return list; };
             const dark = ramp('#000000'), light = ramp('#ffffff');
@@ -51681,7 +53240,7 @@ SOFTWARE.
         // - When the color changes by any other means (HEX field, area, hue, eyedropper, palette) the stripes follow at once, without animation.
         // - While the strip is hovered or keyboard-active, picking a stripe changes the color of the picker at once but the strip stays, so the shades of the color that was there when it was entered can still be browsed.
         // - When the strip is left (pointer away and no keyboard focus in it) and the picker's color is no longer the strip's own color, every stripe updates at once: the new colors blur in over the old ones (0.24s, eased). The old colors stay opaque underneath, so nothing goes dark in between.
-        const KvVariationStrip = ({ color, onPick, onTip, offTip }) => {
+        const KvVariationStrip = ({ color, onPick, onTip, offTip, space = '' }) => {
             const { t, dir } = useLanguage();
             const same = (a, b) => String(a).toLowerCase() === String(b).toLowerCase();
             const [base, setBase] = useState(color);
@@ -51711,7 +53270,7 @@ SOFTWARE.
                 const id = setTimeout(() => setSwap(s => (s === swap ? null : s)), 600);
                 return () => clearTimeout(id);
             }, [swap]);
-            const items = useMemo(() => kvVariations(base), [base]);
+            const items = useMemo(() => kvVariations(base, KV_VAR_N, space), [base, space]);
             shownRef.current = items;
             const mid = Math.max(0, items.findIndex(x => same(x, base)));      // the strip's own color (not always the middle stripe: see kvVariations)
             const exact = same(items[mid], color) ? mid : items.findIndex(x => same(x, color));
@@ -51751,7 +53310,7 @@ SOFTWARE.
                 </div>
             );
         };
-        const KvPaletteBlock = ({ color, onPick }) => {
+        const KvPaletteBlock = ({ color, onPick, space = '' }) => {
             const { t, dir } = useLanguage();
             const wrapRef = useRef(null), tipTimer = useRef(0);
             const [tip, setTip] = useState({ on: false, hex: '', x: 0, y: 0, area: '', seq: 0 });
@@ -51779,7 +53338,7 @@ SOFTWARE.
                 <div className="flex flex-col gap-2" style={{ direction: dir }}>
                     
                     <div ref={wrapRef} className="kv-pal" style={{ direction: dir }}>
-                        <KvVariationStrip color={cur} onPick={onPick} onTip={showTip} offTip={hideTip} />
+                        <KvVariationStrip space={space} color={cur} onPick={onPick} onTip={showTip} offTip={hideTip} />
                         <div className="kv-pal__grid" role="group" aria-label={presetsLabel} style={{ marginTop: 'var(--kv-pal-gap, 15px)' }}>
                             {KV_PRESET_COLORS.map((hx) => (
                                 <button key={hx} type="button" className="kv-sw kv-pal__sw" style={{ background: hx }} aria-label={presetLabel + ' ' + hx.toUpperCase()}
@@ -51838,9 +53397,11 @@ SOFTWARE.
             hsv: { name: 'HSV', ch: [['hue', 0, 360], ['saturation', 0, 100], ['value', 0, 100]] },
             oklch: { name: 'OKLCH', ch: [['lightness', 0, 100], ['chroma', 0, 0.5], ['hue', 0, 360]] },
             oklab: { name: 'OKLab', ch: [['lightness', 0, 100], ['greenRed', -0.5, 0.5], ['blueYellow', -0.5, 0.5]] },
+            evenlab: { name: 'EvenLab', ch: [['lightness', 0, 100], ['greenRed', -0.5, 0.5], ['blueYellow', -0.5, 0.5]] },
+            evenlch: { name: 'EvenLCH', ch: [['lightness', 0, 100], ['chroma', 0, 0.5], ['hue', 0, 360]] },
             cmyk: { name: 'CMYK', ch: [['cyan', 0, 100], ['magenta', 0, 100], ['yellow', 0, 100], ['black', 0, 100]] },
         };
-        const KV_CM_ORDER = ['hex', 'rgb', 'hsl', 'hsv', 'oklch', 'oklab', 'cmyk'];
+        const KV_CM_ORDER = ['hex', 'rgb', 'hsl', 'hsv', 'oklch', 'oklab', 'evenlab', 'evenlch', 'cmyk'];
         // The color picker is the one place that keeps its own per-language names: every channel has a long, a medium and a short name (L, M, S; '|' separates the 14 channels in the order of KV_CM_IDS).
         // The picker shows the longest naming that fits above its fields. Every other text of the app keeps t('key') || 'English'.
         const KV_CM_TXT = {
@@ -51876,7 +53437,7 @@ SOFTWARE.
         // The picker picks the first of these that satisfies the rule: all fields in one row with the long names; the compact two-row layout with the long names (HSL / HSV: [Hue Saturation] [Lightness / Value];
         // OKLCH / OKLab: [Lightness] [Chroma Hue / Green-Red Blue-Yellow]; CMYK 2 x 2); one row with the medium names; one row with the short names. RGB is never split in two rows: one row, or one field per row.
         // Fields are never narrower than 52px. The picker's color-pick button is a column of its own and takes the height of all the rows.
-        const KV_CM_LAYOUTS = { rgb: [[3], [1, 1, 1]], hsl: [[3], [2, 1]], hsv: [[3], [2, 1]], oklch: [[3], [1, 2]], oklab: [[3], [1, 2]], cmyk: [[4], [2, 2]] };
+        const KV_CM_LAYOUTS = { rgb: [[3], [1, 1, 1]], hsl: [[3], [2, 1]], hsv: [[3], [2, 1]], oklch: [[3], [1, 2]], oklab: [[3], [1, 2]], cmyk: [[4], [2, 2]], evenlab: [[3], [1, 2]], evenlch: [[3], [1, 2]] };
         const KV_CM_RATIO = 0.27, KV_CM_GAP = 8, KV_CM_MINW = 52;
         const kvCmWidths = (rows, fieldsW) => {
             const cols = Math.max.apply(null, rows), colW = (fieldsW - KV_CM_GAP * (cols - 1)) / cols, out = [];
@@ -51900,6 +53461,8 @@ SOFTWARE.
                 if (mode === 'hsv') { const [h, sa, v] = c.hsv(); return [kvCmRound(n(h), 0), kvCmRound(n(sa) * 100, 0), kvCmRound(n(v) * 100, 0)]; }
                 if (mode === 'oklch') { const [l, ch, h] = c.oklch(); return [kvCmRound(n(l) * 100, 1), kvCmRound(n(ch), 3), kvCmRound(n(h), 1)]; }
                 if (mode === 'oklab') { const [l, a, b] = c.oklab(); return [kvCmRound(n(l) * 100, 1), kvCmRound(n(a), 3), kvCmRound(n(b), 3)]; }
+                if (mode === 'evenlab') { const [l, a, b] = kvEvLab(hex); return [kvCmRound(l * 100, 1), kvCmRound(a, 3), kvCmRound(b, 3)]; }
+                if (mode === 'evenlch') { const [l, ch, h] = kvEvLch(hex); return [kvCmRound(l * 100, 1), kvCmRound(ch, 3), kvCmRound(ch < 0.001 ? 0 : h, 1)]; }
                 if (mode === 'cmyk') return c.cmyk().map(v => kvCmRound(n(v) * 100, 0));
             } catch (err) { /* fall through */ }
             return [];
@@ -51920,6 +53483,8 @@ SOFTWARE.
                 else if (mode === 'hsv') c = chroma.hsv(v[0], v[1] / 100, v[2] / 100);
                 else if (mode === 'oklch') c = chroma.oklch(v[0] / 100, v[1], v[2]);
                 else if (mode === 'oklab') c = chroma.oklab(v[0] / 100, v[1], v[2]);
+                else if (mode === 'evenlab') c = chroma(kvEvLabHex([v[0] / 100, v[1], v[2]]));
+                else if (mode === 'evenlch') c = chroma(kvEvLchHex(v[0] / 100, v[1], v[2]));
                 else if (mode === 'cmyk') c = chroma.cmyk(v[0] / 100, v[1] / 100, v[2] / 100, v[3] / 100);
                 return c ? c.hex('rgb') : null;
             } catch (err) { return null; }
@@ -51988,7 +53553,7 @@ SOFTWARE.
                 </div>
             );
         }
-        const ColorPicker = ({ color, onChange, alpha = 1, onAlphaChange, alphaLabel = 'shaderBackgroundAlpha', onUse, slotField }) => {
+        const ColorPicker = ({ color, onChange, alpha = 1, onAlphaChange, alphaLabel = 'shaderBackgroundAlpha', onUse, slotField, space, onSpaceChange }) => {
             const { t, dir, language } = useLanguage();
             const isRTL = dir === 'rtl';
             const slotScope = React.useContext(CvSlotScopeContext);
@@ -52022,15 +53587,18 @@ SOFTWARE.
             }, [onChange]);
 
             const draggingRef = React.useRef(false);
-            const [mode, setMode] = React.useState('hex');
+            const [ownMode, setOwnMode] = React.useState('hex');
+            const mode = space === undefined ? ownMode : (space || 'hex');
             const [fields, setFields] = React.useState([]);
+            const fieldsMode = React.useRef(mode);
             const kvCurHex = () => (chroma.valid(effColor) ? chroma(effColor).hex('rgb') : '#000000');
             React.useEffect(() => {
                 if (mode === 'hex' || !chroma.valid(effColor)) return;
                 const hx = chroma(effColor).hex('rgb');
-                setFields(prev => (kvFieldsToHex(mode, prev) === hx ? prev : kvHexToFields(mode, hx)));
+                const sameMode = fieldsMode.current === mode; fieldsMode.current = mode;
+                setFields(prev => (sameMode && kvFieldsToHex(mode, prev) === hx ? prev : kvHexToFields(mode, hx)));
             }, [effColor, mode]);
-            const pickMode = (m) => { setMode(m); setFields(m === 'hex' ? [] : kvHexToFields(m, kvCurHex())); };
+            const pickMode = (m) => { setOwnMode(m); fieldsMode.current = m; if (onSpaceChange) onSpaceChange(m === 'hex' ? '' : m); setFields(m === 'hex' ? [] : kvHexToFields(m, kvCurHex())); };
             const handleField = (i, val) => {
                 const next = fields.slice(); next[i] = val; setFields(next);
                 const hx = kvFieldsToHex(mode, next);
@@ -52080,7 +53648,32 @@ SOFTWARE.
                 updateColor(val, sat, bright);
             };
 
+            // In the Evenlab modes the hue slider turns the EvenLCh hue and holds lightness and chroma. The anchor keeps them from drifting while dragging.
+            const evenAnchor = React.useRef(null);
+            const [, setEvenTick] = React.useState(0);
+            let even = null;
+            if (kvIsEven(mode) && chroma.valid(effColor)) {
+                const hx = chroma(effColor).hex('rgb');
+                if (!evenAnchor.current || evenAnchor.current.out !== hx) {
+                    const [L, C, h] = kvEvLch(hx);
+                    evenAnchor.current = { L, C, h: C < 0.001 ? 0 : h, out: hx };
+                }
+                even = evenAnchor.current;
+            }
+            const trackL = even ? Math.round(even.L * 100) / 100 : 0, trackC = even ? Math.round(Math.max(even.C, 0.08) * 100) / 100 : 0;
+            const evenTrack = React.useMemo(() => (trackC ? Array.from({ length: 13 }, (_, i) => kvEvLchHex(trackL, trackC, i * 30)).join(', ') : ''), [trackL, trackC]);
+            const handleEvenHue = (e) => {
+                even.h = Number(e.target.value);
+                even.out = kvEvLchHex(even.L, even.C, even.h);
+                setEvenTick(n => n + 1);
+                onChange(even.out);
+            };
+
             const handleInputChange = (val) => {
+                if (/^\s*evenl(ab|ch)\([^()]*\)\s*$/i.test(val)) {
+                    try { const hex = KvEv.toHex(KvEv.parse(val.trim())); setInputValue(hex); onChange(hex); return; }
+                    catch (err) { /* not readable: treat it as ordinary text */ }
+                }
                 setInputValue(val);
                 if (kvIsHex(val)) {
                     onChange(kvNormHex(val));
@@ -52098,7 +53691,7 @@ SOFTWARE.
                     <div ref={containerRef} onPointerDown={clear ? undefined : handleAreaMouseDown} onPointerMove={handleAreaMove} onPointerUp={handleAreaUp} onPointerCancel={handleAreaUp} aria-disabled={clear} className={'relative w-full h-32 rounded-lg ' + (clear ? 'grayscale opacity-40 pointer-events-none select-none' : 'cursor-crosshair')} style={{ background: isRTL ? `linear-gradient(to left, #fff, hsl(${hue}, 100%, 50%)), linear-gradient(to top, #000, transparent)` : `linear-gradient(to right, #fff, hsl(${hue}, 100%, 50%)), linear-gradient(to top, #000, transparent)`, backgroundBlendMode: 'multiply', touchAction: 'none', outline: '1px solid var(--kv-border-2, #2a2a2a)', outlineOffset: -1 }}>
                         <div className="absolute rounded-full border-2 border-white pointer-events-none transform -translate-x-1/2 -translate-y-1/2" style={{ width: 16, height: 16, boxSizing: 'border-box', left: isRTL ? `${100 - sat}%` : `${sat}%`, top: `${100 - bright}%`, boxShadow: '0 0 0 1px rgba(0,0,0,.5), 0 1px 5px 1px rgba(0,0,0,.45)' }} />
                     </div>
-                    <input type="range" min="0" max="360" step="1" value={displayedHue} onChange={handleHueChange} disabled={clear} tabIndex={clear ? -1 : 0} className={'w-full h-3 rounded-lg appearance-none ' + (clear ? 'grayscale opacity-40 pointer-events-none' : 'cursor-pointer')} style={{ background: isRTL ? 'linear-gradient(to left, red, yellow, lime, cyan, blue, magenta, red)' : 'linear-gradient(to left, red, magenta, blue, cyan, lime, yellow, red)' }} />
+                    <input type="range" min="0" max="360" step="1" value={even ? Math.round(even.h) : displayedHue} onChange={even ? handleEvenHue : handleHueChange} disabled={clear} tabIndex={clear ? -1 : 0} className={'w-full h-3 rounded-lg appearance-none ' + (clear ? 'grayscale opacity-40 pointer-events-none' : 'cursor-pointer')} style={{ background: even ? `linear-gradient(to ${isRTL ? 'left' : 'right'}, ${evenTrack})` : isRTL ? 'linear-gradient(to left, red, yellow, lime, cyan, blue, magenta, red)' : 'linear-gradient(to left, red, magenta, blue, cyan, lime, yellow, red)' }} />
                     {typeof onAlphaChange === 'function' && <ShaderSlider label={t(alphaLabel) || 'Background Alpha'} value={Number.isFinite(Number(alpha)) ? Math.max(0, Math.min(1, Number(alpha))) : 1} min={0} max={1} step={0.01} update={v => onAlphaChange(Math.round(Math.max(0, Math.min(1, Number(v))) * 100) / 100)} dir={dir} />}
                     <div style={{ direction: dir }}><KvModeSelect value={mode} onChange={pickMode} options={modeOptions} label={kvCmModeLabel(language)} /></div>
                     <div className="flex items-stretch gap-2" style={{ direction: dir }}>
@@ -52118,7 +53711,7 @@ SOFTWARE.
                         </div>}</div>
                     </div>
                     <KvContrastReadings color={readColor} caption />
-                    {!clear && <KvPaletteBlock color={readColor} onPick={(hx) => { setInputValue(hx); onChange(hx); }} />}
+                    {!clear && <KvPaletteBlock space={mode} color={readColor} onPick={(hx) => { setInputValue(hx); onChange(hx); }} />}
                     </div>
                     {slotScope && slotData.colors.length > 0 && <div className="flex flex-col gap-2" style={{ direction: dir }}>
                         <div className="relative" style={{ minHeight: 32 }}>
@@ -53230,7 +54823,7 @@ SOFTWARE.
             );
         };
 
-        const ColorCard = ({ hex, label, onHexChange, tall = false, noCopy = false, paletteBlock = true }) => {
+        const ColorCard = ({ hex, label, onHexChange, tall = false, noCopy = false, paletteBlock = true, space = '' }) => {
             const { t, dir } = useLanguage();
             const isRTL = dir === 'rtl';
             const [copied, setCopied] = useState(false);
@@ -53288,7 +54881,7 @@ SOFTWARE.
                         <span className="text-[10px] text-gray-500">{(t('contrastRatio') || "Contrast Ratio")}:</span>
                         <KvContrastReadings color={chroma.valid(hex) ? chroma(hex).hex('rgb') : '#000000'} />
                     </div>
-                    {editable && paletteBlock && <div style={{ marginTop: 4 }}><KvPaletteBlock color={chroma.valid(hex) ? chroma(hex).hex('rgb') : '#000000'} onPick={commit} /></div>}
+                    {editable && paletteBlock && <div style={{ marginTop: 4 }}><KvPaletteBlock space={space} color={chroma.valid(hex) ? chroma(hex).hex('rgb') : '#000000'} onPick={commit} /></div>}
                 </motion.div>
             );
         };
@@ -56984,7 +58577,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 
-[Hash without Sine](https://www.shadertoy.com/view/4djSRW) by [Dave_Hoskins](https://www.shadertoy.com/user/Dave_Hoskins)
+[Hash without Sine](https://www.shadertoy.com/view/4djSRW) by [Dave_Hoskins](https://www.shadertoy.com/user/Dave_Hoskins) (2014-09-01)
 
 Licensed under CC BY-NC-SA 4.0: https://creativecommons.org/licenses/by-nc-sa/4.0/
 (Note: The Sound tab comment cites CC BY-NC-SA 3.0.)
@@ -57050,6 +58643,38 @@ Permission is hereby granted, free of charge, to any person obtaining a copy of 
 The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+
+[EvenLab/EvenLch](https://meetevenlab.vercel.app/) developed by [@XorDev](https://x.com/XorDev)
+
+/* SPDX-License-Identifier: MIT. Copyright (c) 2026 The Evenlab authors */
+/* Evenlab 0.1 in plain CSS. No JavaScript and no build step.
+// Evenlab for Color.js (colorjs.io): adds the spaces 'evenlab', 'evenlch' and 'evenlab-mix'.
+// Evenlab for culori (culorijs.org): adds the modes 'evenlab' and 'evenlch'.
+// Evenlab 0.1: a perceptual color space. ES module, no dependencies.
+// Evenlab for PostCSS (Vite, Next.js, Tailwind and most other build tools run PostCSS).
+
+MIT License
+
+Copyright (c) 2026 The Evenlab authors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 `.replace(/\\`/g, '`');
 
         const MadeByBlock = ({ compact = false }) => {
@@ -68285,7 +69910,7 @@ function drawGardenButterfly(c, now) {
                 const latin = (str) => Array.from(str, ch => ch.charCodeAt(0) & 255);
                 const sw = cvPngChunk('tEXt', Uint8Array.from([...latin('Software'), 0, ...latin('Kvish')]));
                 const exif = cvPngChunk('eXIf', Uint8Array.from([0x49, 0x49, 42, 0, 8, 0, 0, 0, 1, 0, 0x31, 0x01, 2, 0, 6, 0, 0, 0, 26, 0, 0, 0, 0, 0, 0, 0, ...latin('Kvish'), 0]));
-                const xmp = '<?xpacket begin="\uFEFF" id="W5M0MpCehiHzreSzNTczkc9d"?><x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:tiff="http://ns.adobe.com/tiff/1.0/" xmp:CreatorTool="Kvish" tiff:Software="Kvish-NC"/></rdf:RDF></x:xmpmeta><?xpacket end="w"?>';
+                const xmp = '<?xpacket begin="\uFEFF" id="W5M0MpCehiHzreSzNTczkc9d"?><x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:tiff="http://ns.adobe.com/tiff/1.0/" xmp:CreatorTool="Kvish" tiff:Software="Kvish"/></rdf:RDF></x:xmpmeta><?xpacket end="w"?>';
                 const itxt = cvPngChunk('iTXt', Uint8Array.from([...latin('XML:com.adobe.xmp'), 0, 0, 0, 0, 0, ...new TextEncoder().encode(xmp)]));
                 return new Blob([buf.subarray(0, 33), sw, exif, itxt, buf.subarray(33)], { type: 'image/png' });
             } catch (e) { return blob; }
@@ -71336,9 +72961,9 @@ function drawGardenButterfly(c, now) {
             if (kvPlain(o.eraser)) { const e = o.eraser; c.eraser = { mode: e.mode === 'restore' ? 'restore' : 'erase', shape: e.shape === 'square' ? 'square' : 'round', size: cvNum(e.size, 0.05, 0.002, 0.6), hardness: cvNum(e.hardness, 0.7, 0, 1), strength: cvNum(e.strength, 1, 0.01, 1), spacing: cvNum(e.spacing, 0.15, 0.02, 1), target: e.target === 'vol' || e.target === 'rim' || e.target === 'rel' ? e.target : 'layer', lightId: typeof e.lightId === 'string' ? e.lightId.slice(0, 40) : '' }; }
             if (o.marqueeMode === 'touch' || o.marqueeMode === 'inside') c.marqueeMode = o.marqueeMode;
             if (kvPlain(o.image)) { const i = o.image; c.image = { fit: i.fit === 'cover' ? 'cover' : 'contain', zoom: cvNum(i.zoom, 1, 0.1, 10), shiftX: cvNum(i.shiftX, 0, -1, 1), shiftY: cvNum(i.shiftY, 0, -1, 1), blur: cvNum(i.blur, 0, 0, 1000), frozen: i.frozen === true, manualTime: cvNum(i.manualTime, 0, 0, KV_TIME_LIMIT), name: typeof i.name === 'string' ? i.name.slice(0, 200) : '', ai: kvSanitizeAi(i.ai), bgAlpha: cvNum(i.bgAlpha, 1, 0, 1), hash: typeof i.hash === 'string' ? i.hash.slice(0, 80) : '', file: typeof i.file === 'string' ? i.file : '', mime: typeof i.mime === 'string' ? i.mime : '' }; }
-            if (kvPlain(o.mix)) { const m = o.mix; c.mix = { c1: kvHex(m.c1, '#00A2FA'), c2: kvHex(m.c2, '#FA00A2'), mode: ['rgb', 'lch', 'lab', 'hsl'].includes(m.mode) ? m.mode : 'rgb', steps: Math.round(cvNum(m.steps, 5, 3, 120)) }; }
+            if (kvPlain(o.mix)) { const m = o.mix; c.mix = { c1: kvHex(m.c1, '#00A2FA'), c2: kvHex(m.c2, '#FA00A2'), mode: KV_MIX_IDS.includes(m.mode) ? m.mode : 'rgb', steps: Math.round(cvNum(m.steps, 5, 3, 120)), unit: m.unit === 'percent' ? 'percent' : 'steps', percent: Math.round(cvNum(m.percent, 50, 0, 100)), aperture: cvNum(m.aperture, 0.5, 0, 1), spaces: [0, 1].map(i => kvSpaceOk(Array.isArray(m.spaces) ? m.spaces[i] : '')) }; }
             if (kvPlain(o.model)) c.model = { manual: o.model.manual === true };
-            if (kvPlain(o.brightness)) { const b = o.brightness; c.brightness = { base: kvHex(b.base, '#00A2FA'), mode: b.mode === 'darken' ? 'darken' : 'lighten', steps: Math.round(cvNum(b.steps, 6, 3, 120)) }; }
+            if (kvPlain(o.brightness)) { const b = o.brightness; c.brightness = { base: kvHex(b.base, '#00A2FA'), mode: b.mode === 'darken' ? 'darken' : 'lighten', steps: Math.round(cvNum(b.steps, 6, 3, 120)), unit: b.unit === 'percent' ? 'percent' : 'steps', percent: Math.round(cvNum(b.percent, 50, 0, 100)), space: kvSpaceOk(b.space) }; }
             return c;
         };
         const kvReadCanvasBody = async (body, zipRead, find, fmt) => {
@@ -71445,7 +73070,7 @@ function drawGardenButterfly(c, now) {
             const doc = {}; Object.keys(st.doc).forEach(k => { if (k[0] !== '_') doc[k] = st.doc[k]; });
             const palette = kvPtabUsed(layers);
             const canvasBody = { app: CV_FILE_APP, version: KV_PKG_FORMAT, exportedAt, measurementSystem: doc.mode, doc, grid: st.grid, fonts: st.fonts || [], layers, assets: assetMeta };
-            if (palette) canvasBody.ptab = st.ptab || cvPtabDefault();
+            if (palette || (st.ptab && st.ptab.space)) canvasBody.ptab = st.ptab || cvPtabDefault();
             files.unshift({ name: 'canvas.json', data: JSON.stringify(canvasBody) });
             let cfg = null, imageFile = null;
             const app = opts.app || null;
@@ -73919,7 +75544,7 @@ void main(){
                     </div>
                 </div>, document.body);
         };
-        const KV_SVG_META = '<metadata><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:CreatorTool="Kvish-NC"/></rdf:RDF></metadata>';
+        const KV_SVG_META = '<metadata><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:CreatorTool="Kvish"/></rdf:RDF></metadata>';
         const cvDownload = (blob, name) => {
             const url = URL.createObjectURL(blob);
             const a = document.createElement('a');
@@ -77476,11 +79101,9 @@ void main(){
             );
         };
 
-        const cvPaletteHarmonies = (base) => {
+        const cvPaletteHarmonies = (base, space = '') => {
             if (!chroma.valid(base)) return [];
-            const c = chroma(base), rawHue = c.get('hsl.h');
-            const h = Number.isFinite(rawHue) ? rawHue : 0, sat = c.get('hsl.s'), light = c.get('hsl.l');
-            const hue = d => chroma.hsl(((h + d) % 360 + 360) % 360, sat, light).hex();
+            const hue = d => kvRotate(space, base, d);
             const list = [
                 { id: 'analogous', colors: [hue(-30), base, hue(30)] },
                 { id: 'triad', colors: [base, hue(120), hue(240)] },
@@ -77488,7 +79111,7 @@ void main(){
                 { id: 'splitComp', colors: [base, hue(150), hue(210)] },
                 { id: 'square', colors: [base, hue(90), hue(180), hue(270)] },
                 { id: 'tetradic', colors: [base, hue(60), hue(180), hue(240)] },
-                { id: 'monochromatic', colors: chroma.scale([c.darken(2), base, c.brighten(2)]).mode('lch').colors(5) },
+                { id: 'monochromatic', colors: kvMono(space, base) },
             ];
             // Convergence: every color any of the modes above can produce, each one only once
             const seen = new Set(), all = [];
@@ -77504,27 +79127,40 @@ void main(){
         // =========================================================================
         const CV_HARMONY_IDS = ['analogous', 'triad', 'complementary', 'splitComp', 'square', 'tetradic', 'monochromatic', 'convergence'];
         const CV_PTAB_MAX = 16;
-        const cvPtabDefault = () => ({ base: '#00A2FA', harmony: 'analogous', lock: false, slots: [] });
+        const cvPtabDefault = () => ({ base: '#00A2FA', harmony: 'analogous', lock: false, slots: [], space: '' });
+        const kvSpaceOk = (v) => (v !== 'hex' && KV_CM_ORDER.includes(v) ? v : '');
         const cvSanitizePtab = (r) => {
             const p = r && typeof r === 'object' ? r : {}, b = cvPtabDefault();
             const slots = (Array.isArray(p.slots) ? p.slots : []).slice(0, CV_PTAB_MAX).map(s => s && cvColor(s.hex, null) ? { hex: cvColor(s.hex, '#000000'), locked: !!s.locked } : null).filter(Boolean);
-            return { base: cvColor(p.base, b.base), harmony: CV_HARMONY_IDS.includes(p.harmony) ? p.harmony : b.harmony, lock: !!p.lock, slots };
+            return { base: cvColor(p.base, b.base), harmony: CV_HARMONY_IDS.includes(p.harmony) ? p.harmony : b.harmony, lock: !!p.lock, slots, space: kvSpaceOk(p.space) };
         };
-        const cvRandomColor = () => chroma.hsl(window.kvRand() * 360, 0.55 + window.kvRand() * 0.35, 0.4 + window.kvRand() * 0.25).hex();
+        const cvRandomColor = (space = '', avoid = []) => {
+            if (kvIsEven(space)) {
+                try { return KvEv.toHex(KvEv.spreadColors(1, { avoid: avoid.filter(c => chroma.valid(c)).map(kvHex6), L: [0.35, 0.85], C: [0.06, 0.3], random: window.kvRand })[0]); }
+                catch (err) { /* fall back to the HSL pick */ }
+            }
+            return chroma.hsl(window.kvRand() * 360, 0.55 + window.kvRand() * 0.35, 0.4 + window.kvRand() * 0.25).hex();
+        };
         // Fills every UNLOCKED slot from the harmony (index by index). `random` first moves the base to a random hue.
         const cvPtabRegen = (pt, random) => {
             let base = pt.base;
-            if (random && chroma.valid(base)) {
+            if (random && chroma.valid(base) && kvIsEven(pt.space)) {
+                const [L, C, h] = kvEvLch(base);
+                base = kvEvLchHex(cvClamp(L * (0.8 + window.kvRand() * 0.4), 0.3, 0.8), cvClamp(C * (0.7 + window.kvRand() * 0.6), 0.05, 0.3), (h + 30 + window.kvRand() * 300) % 360);
+            } else if (random && chroma.valid(base) && pt.space) {
+                base = kvRotate(pt.space, base, 30 + window.kvRand() * 300);
+            } else if (random && chroma.valid(base)) {
                 const c = chroma(base), h = Number.isFinite(c.get('hsl.h')) ? c.get('hsl.h') : 0;
                 base = chroma.hsl((h + 30 + window.kvRand() * 300) % 360, cvClamp(c.get('hsl.s') * (0.7 + window.kvRand() * 0.6), 0.2, 1), cvClamp(c.get('hsl.l') * (0.8 + window.kvRand() * 0.4), 0.25, 0.8)).hex();
             }
-            const all = cvPaletteHarmonies(base);
+            const all = cvPaletteHarmonies(base, pt.space);
             const opt = all.find(o => o.id === pt.harmony) || all[0];
             const cols = opt ? opt.colors : [];
             if (!cols.length) return pt.slots;
             return pt.slots.map((s, i) => {
                 if (s.locked) return s;
-                const hex = i < cols.length ? cols[i] : chroma(cols[i % cols.length]).set('hsl.h', '+' + (25 * Math.floor(i / cols.length))).hex();
+                const turn = 25 * Math.floor(i / cols.length);
+                const hex = i < cols.length ? cols[i] : (pt.space ? kvRotate(pt.space, cols[i % cols.length], turn) : chroma(cols[i % cols.length]).set('hsl.h', '+' + turn).hex());
                 return { ...s, hex };
             });
         };
@@ -78374,7 +80010,7 @@ void main(){
             const moveSlot = (from, to) => { if (from === to || to < 0 || to >= slots.length) return; setSlots(list => { const a = [...list]; const [x] = a.splice(from, 1); a.splice(to, 0, x); return a; }, 'ptab-move'); };
             const replaceWith = (i) => { if (!pending) return; setSlots(list => list.map((s, k) => k === i ? { hex: pending, locked: true } : s), 'ptab-replace'); clearPending(); };
             const addPending = () => { if (!pending || full) return; setSlots(list => [...list, { hex: pending, locked: true }], 'ptab-add'); clearPending(); };
-            const addRandom = () => { if (!full) setSlots(list => [...list, { hex: cvRandomColor(), locked: false }], 'ptab-add'); };
+            const addRandom = () => { if (!full) setSlots(list => [...list, { hex: cvRandomColor(ptab.space, list.map(s => s.hex)), locked: false }], 'ptab-add'); };
             const back = () => { if (dirty) setConfirm(true); else onCancel(); };
             const btn = 'px-3 py-1.5 rounded-lg border border-white/10 text-xs text-gray-200 hover:bg-white/10 hover:text-white transition-colors disabled:opacity-40 disabled:pointer-events-none';
             return (
@@ -87805,12 +89441,30 @@ void main()
             const [mix2, setMix2] = useState("#FA00A2");
             const [mixMode, setMixMode] = useState("rgb");
             const [mixSteps, setMixSteps] = useState(5);
+            const [mixUnit, setMixUnit] = useState('steps');
+            const [mixPercent, setMixPercent] = useState(50);
+            const [mixAperture, setMixAperture] = useState(0.5);
+            const [mixSpaces, setMixSpaces] = useState(['', '']);      // color mode of the two mixer pickers
+            const mixBeforeEven = useRef('rgb');
+            const [brightSpace, setBrightSpace] = useState('');
+            const [brightUnit, setBrightUnit] = useState('steps');
+            const [brightPercent, setBrightPercent] = useState(50);
+            const mixEven = mixSpaces.includes('evenlch') ? 'evenlch' : (mixSpaces.includes('evenlab') ? 'evenlab' : '');
+            // Picking Evenlab / EvenLCh in either picker switches Mix Mode to it (and back when neither uses it). Curve modes stay and work in that space.
+            const setMixSpace = (i, m) => {
+                const next = [...mixSpaces]; next[i] = m; setMixSpaces(next);
+                if (!(kvIsEven(m) || kvIsEven(mixSpaces[i])) || KV_MIX_CURVES.includes(mixMode)) return;
+                const even = kvIsEven(m) ? m : (kvIsEven(next[1 - i]) ? next[1 - i] : '');
+                if (even) { if (!kvIsEven(mixMode)) mixBeforeEven.current = mixMode; setMixMode(even); }
+                else if (kvIsEven(mixMode)) setMixMode(mixBeforeEven.current);
+            };
+            const setBaseSpace = (v) => setPtab(cur => { const n = { ...cur, space: kvSpaceOk(v) }; return n.lock && chroma.valid(n.base) ? { ...n, slots: cvPtabRegen(n, false) } : n; }, 'ptab-space');
             const [brightBase, setBrightBase] = useState("#00A2FA");
             const [brightMode, setBrightMode] = useState("lighten");
             const [brightSteps, setBrightSteps] = useState(6);
 
             // Computed Nof Go
-            const patternPaletteOptions = useMemo(() => Object.assign(cvPaletteHarmonies(baseColor), { custom: ptab.lock && ptab.slots.length > 0 }), [baseColor, ptab.lock, ptab.slots.length]);
+            const patternPaletteOptions = useMemo(() => Object.assign(cvPaletteHarmonies(baseColor, ptab.space), { custom: ptab.lock && ptab.slots.length > 0 }), [baseColor, ptab.space, ptab.lock, ptab.slots.length]);
             const harmonies = useMemo(() => {
                 const option = patternPaletteOptions.find(p => p.id === harmony);
                 return option ? option.colors : [];
@@ -87870,13 +89524,20 @@ void main()
 
             const mixes = useMemo(() => {
                 if (!chroma.valid(mix1) || !chroma.valid(mix2)) return [];
-                return chroma.scale([mix1, mix2]).mode(mixMode).colors(mixSteps);
-            }, [mix1, mix2, mixMode, mixSteps]);
+                const at = (t) => kvBlend(mix1, mix2, t, mixMode, mixAperture, mixEven);
+                if (mixUnit === 'percent') return [kvHex6(mix1), at(mixPercent / 100), kvHex6(mix2)];
+                if (KV_MIX_BASIC.includes(mixMode)) return chroma.scale([mix1, mix2]).mode(mixMode).colors(mixSteps);
+                return Array.from({ length: mixSteps }, (_, i) => at(i / (mixSteps - 1)));
+            }, [mix1, mix2, mixMode, mixSteps, mixUnit, mixPercent, mixAperture, mixEven]);
 
             const brights = useMemo(() => {
                 if (!chroma.valid(brightBase)) return [];
-                return brightMode === 'lighten' ? chroma.scale([brightBase, '#ffffff']).mode('lab').colors(brightSteps) : chroma.scale([brightBase, '#000000']).mode('lab').colors(brightSteps);
-            }, [brightBase, brightMode, brightSteps]);
+                const end = brightMode === 'lighten' ? '#ffffff' : '#000000';
+                const at = (t) => (kvIsEven(brightSpace) ? kvBlend(brightBase, end, t, brightSpace) : chroma.scale([brightBase, end]).mode('lab')(t).hex('rgb'));
+                if (brightUnit === 'percent') return [kvHex6(brightBase), at(brightPercent / 100)];
+                if (!kvIsEven(brightSpace)) return chroma.scale([brightBase, end]).mode('lab').colors(brightSteps);
+                return Array.from({ length: brightSteps }, (_, i) => at(i / (brightSteps - 1)));
+            }, [brightBase, brightMode, brightSteps, brightSpace, brightUnit, brightPercent]);
 
             // Utils
             const updateNested = (cat, key, val) => setSettings(p => {
@@ -87960,8 +89621,8 @@ void main()
                         measurementSystem: canvasDoc.stRef.current.doc.mode, toolPanel: cvToolboxStore.pos, exportNames: { ...cvExportNames }, slots: cvSlotStore.get(),
                         settings: settingsOut, guides: cvGuideStore.v, eraser: canvasDoc.eraser, marqueeMode: canvasDoc.marqueeMode,
                         image: { fit: imageFit, zoom: imageZoom, shiftX: imageShiftX, shiftY: imageShiftY, blur: imageBlur, frozen: imageFrozen, manualTime: imageManualTime, name: imageName, ai: imageAi, bgAlpha: imageBgAlpha, hash: hashNow },
-                        mix: { c1: mix1, c2: mix2, mode: mixMode, steps: mixSteps },
-                        brightness: { base: brightBase, mode: brightMode, steps: brightSteps },
+                        mix: { c1: mix1, c2: mix2, mode: mixMode, steps: mixSteps, unit: mixUnit, percent: mixPercent, aperture: mixAperture, spaces: mixSpaces },
+                        brightness: { base: brightBase, mode: brightMode, steps: brightSteps, unit: brightUnit, percent: brightPercent, space: brightSpace },
                         model: { manual: kvModelPrefs.get().manual === true },
                     },
                 };
@@ -87987,9 +89648,9 @@ void main()
                     setImageFit(i.fit); setImageZoom(i.zoom); setImageShiftX(i.shiftX); setImageShiftY(i.shiftY); setImageBlur(i.blur); setImageFrozen(i.frozen); setImageManualTime(i.manualTime); setImageAi(i.ai); setImageBgAlpha(i.bgAlpha);
                     if (imageBlob) { setImageUrl(prev => { if (prev) URL.revokeObjectURL(prev); return URL.createObjectURL(imageBlob); }); setImageName(i.name || ''); }
                 });
-                if (cfg.mix) step(() => { setMix1(cfg.mix.c1); setMix2(cfg.mix.c2); setMixMode(cfg.mix.mode); setMixSteps(cfg.mix.steps); });
+                if (cfg.mix) step(() => { setMix1(cfg.mix.c1); setMix2(cfg.mix.c2); setMixMode(cfg.mix.mode); setMixSteps(cfg.mix.steps); setMixUnit(cfg.mix.unit); setMixPercent(cfg.mix.percent); setMixAperture(cfg.mix.aperture); setMixSpaces(cfg.mix.spaces); });
                 if (cfg.model) step(() => kvSetManual(cfg.model.manual === true));
-                if (cfg.brightness) step(() => { setBrightBase(cfg.brightness.base); setBrightMode(cfg.brightness.mode); setBrightSteps(cfg.brightness.steps); });
+                if (cfg.brightness) step(() => { setBrightBase(cfg.brightness.base); setBrightMode(cfg.brightness.mode); setBrightSteps(cfg.brightness.steps); setBrightUnit(cfg.brightness.unit); setBrightPercent(cfg.brightness.percent); setBrightSpace(cfg.brightness.space); });
             };
             const handleExport = async () => {
                 const exportNm = await cvAskName('config'); if (exportNm === null) return;
@@ -92417,13 +94078,16 @@ void main()
 
                     {/* TAB: PALETTE (Nof Go) */}
                     {activeTab === 'palette' && (
-                    <div className="space-y-6 animate-in fade-in slide-in-from-right-4">
-                        <div>
+                    <div className="kv-cq animate-in fade-in slide-in-from-right-4">
+                        <div className="kv-two">
+                        <KvStickyColumn>
                         <label className="text-xs text-gray-500 font-bold uppercase tracking-widest mb-3 block">
                             {(t('baseColor') || "Base Color")}
                         </label>
-                        <ColorPicker color={baseColor} onChange={setBaseColor} onUse={useColorHandler} />
-                        </div>
+                        <ColorPicker space={ptab.space} onSpaceChange={setBaseSpace} color={baseColor} onChange={setBaseColor} onUse={useColorHandler} />
+                        </KvStickyColumn>
+                        <div>
+                        <div className="kv-two__side">
                         <StaticSelect
                         options={[
                             { value: 'analogous', label: t('analogous') || "Analogous" },
@@ -92444,14 +94108,15 @@ void main()
                             <p className="text-[11px] text-gray-500 leading-relaxed">{(t('palLockHint') || "Lock the colors you like, then regenerate the rest. Locked colors are kept when the base color or mode changes, and linked patterns use this palette.")}</p>
                             {ptab.lock && <div className="flex flex-wrap gap-2">
                                 <FlipButton onClick={() => setPtab(cur => ({ ...cur, slots: cvPtabRegen(cur, true) }), 'ptab-regen')} className="px-3 py-1.5 rounded-lg bg-accent text-black text-xs font-semibold hover:bg-white transition-colors">{(t('palRegenerate') || "Regenerate unlocked")}</FlipButton>
-                                <FlipButton onClick={() => setPtab(cur => cur.slots.length >= CV_PTAB_MAX ? cur : ({ ...cur, slots: [...cur.slots, { hex: cvRandomColor(), locked: false }] }), 'ptab-add')} className="px-3 py-1.5 rounded-lg bg-white/10 text-white text-xs font-semibold hover:bg-white/20 transition-colors">{(t('addColor') || "Add color")}</FlipButton>
+                                <FlipButton onClick={() => setPtab(cur => cur.slots.length >= CV_PTAB_MAX ? cur : ({ ...cur, slots: [...cur.slots, { hex: cvRandomColor(cur.space, cur.slots.map(s => s.hex)), locked: false }] }), 'ptab-add')} className="px-3 py-1.5 rounded-lg bg-white/10 text-white text-xs font-semibold hover:bg-white/20 transition-colors">{(t('addColor') || "Add color")}</FlipButton>
                                 <FlipButton onClick={() => openBuilder(null)} className="px-3 py-1.5 rounded-lg bg-white/10 text-white text-xs font-semibold hover:bg-white/20 transition-colors">{(t('palEditPalette') || "Edit palette")}</FlipButton>
                             </div>}
                         </div>}
+                        <KvVisionCheck colors={patternActive && ptab.lock && ptab.slots.length ? ptab.slots.map(s => s.hex) : harmonies} />
                         <div className="grid grid-cols-1 gap-4">
                         {patternActive && ptab.lock && ptab.slots.length ? ptab.slots.map((s, i) => (
                             <div key={i} className="relative rounded-xl">
-                                <ColorCard tall noCopy paletteBlock={typeof ptab !== 'undefined' && !!ptab.lock} hex={s.hex} onHexChange={v => setPtab(cur => ({ ...cur, slots: cur.slots.map((x, k) => k === i ? { ...x, hex: v } : x) }), 'ptab-hsl' + i)} />
+                                <ColorCard space={ptab.space} tall noCopy paletteBlock={typeof ptab !== 'undefined' && !!ptab.lock} hex={s.hex} onHexChange={v => setPtab(cur => ({ ...cur, slots: cur.slots.map((x, k) => k === i ? { ...x, hex: v } : x) }), 'ptab-hsl' + i)} />
                                 <div className="absolute top-4 end-14 flex items-center gap-1">
                                     <button type="button" disabled={i === 0} aria-label={(t('palMoveUp') || "Move color up")} title={(t('palMoveUp') || "Move color up")} onClick={() => moveSlot(i, i - 1)}
                                         className="w-8 h-8 rounded-full flex items-center justify-center border bg-black/60 text-gray-200 border-white/20 hover:bg-white/20 disabled:opacity-30 disabled:pointer-events-none transition-colors">{'\u2191'}</button>
@@ -92461,8 +94126,11 @@ void main()
                                 <CvSlotLockButton locked={s.locked} className="absolute top-4 end-4" onClick={() => setPtab(cur => ({ ...cur, slots: cur.slots.map((x, k) => k === i ? { ...x, locked: !x.locked } : x) }), 'ptab-lock' + i)} />
                             </div>
                         )) : harmonies.map((c, i) => (
-                            <ColorCard key={i} hex={c} />
+                            <ColorCard key={i} hex={c} space={ptab.space} />
                         ))}
+                        </div>
+                        </div>
+                        </div>
                         </div>
                     </div>
                     )}
@@ -92470,13 +94138,14 @@ void main()
                     {/* TAB: MIX (Nof Go) */}
                     {activeTab === 'mix' && (
                     <div className="space-y-6 animate-in fade-in slide-in-from-right-4">
-                        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                        <div className="kv-cq">
+                        <div className="kv-pair">
                         <div>
                             <label className="text-xs text-gray-500 font-bold uppercase tracking-widest mb-2 block">
                             {(t('firstColor') || "First Color")}
                             </label>
                             <div className="origin-top-left">
-                            <ColorPicker color={mix1} onChange={setMix1} onUse={useColorHandler} />
+                            <ColorPicker space={mixSpaces[0]} onSpaceChange={m => setMixSpace(0, m)} color={mix1} onChange={setMix1} onUse={useColorHandler} />
                             </div>
                         </div>
                         <div>
@@ -92484,16 +94153,28 @@ void main()
                             {(t('secondColor') || "Second Color")}
                             </label>
                             <div className="origin-top-left">
-                            <ColorPicker color={mix2} onChange={setMix2} onUse={useColorHandler} />
+                            <ColorPicker space={mixSpaces[1]} onSpaceChange={m => setMixSpace(1, m)} color={mix2} onChange={setMix2} onUse={useColorHandler} />
                             </div>
                         </div>
                         </div>
+</div>
                         <StaticSelect
                         label={t('mixMode') || "Mix Mode"}
-                        options={[{ value: 'rgb', label: t('chromaModeRgb') || "RGB" }, { value: 'lch', label: t('mixModeLch') || "LCH" }, { value: 'lab', label: t('mixModeLab') || "Lab" }, { value: 'hsl', label: t('mixModeHsl') || "HSL" }]}
+                        options={[{ value: 'rgb', label: t('chromaModeRgb') || "RGB" }, { value: 'lch', label: t('mixModeLch') || "LCH" }, { value: 'lab', label: t('mixModeLab') || "Lab" }, { value: 'hsl', label: t('mixModeHsl') || "HSL" }, { value: 'evenlab', label: t('mixModeEvenlab') || "Evenlab" }, { value: 'evenlch', label: t('mixModeEvenlch') || "EvenLCh" }, { value: 'log', label: t('logarithmicAdjective') || "Logarithmic" }, { value: 'parabolic', label: t('parabolicAdjective') || "Parabolic" }, { value: 'quadratic', label: t('quadraticAdjective') || "Quadratic" }]}
                         selectedValue={mixMode}
                         onChange={setMixMode}
                         />
+                        {mixMode === 'quadratic' && (
+                        <div>
+                        <label className="text-xs text-gray-500 mb-2 block flex justify-between gap-2">
+                            <span>{t('zbGrpApertureNoun') || 'Aperture'}</span>
+                            <span className="text-accent" dir="ltr">{mixAperture.toFixed(2)}</span>
+                        </label>
+                        <CustomSlider min={0} max={1} step={0.01} value={mixAperture} onValueChange={setMixAperture} isRTL={dir === 'rtl'} />
+                        </div>
+                        )}
+                        <KvUnitToggle value={mixUnit} onChange={setMixUnit} />
+                        {mixUnit === 'steps' ? (
                         <div>
                         <label className="text-xs text-gray-500 mb-2 block flex justify-between">
                             <span>{(t('steps') || "Steps")}</span>
@@ -92508,9 +94189,19 @@ void main()
                             isRTL={dir === 'rtl'}
                         />
                         </div>
+                        ) : (
+                        <div>
+                        <label className="text-xs text-gray-500 mb-2 block flex justify-between gap-2">
+                            <span>{t('percentageNoun') || 'Percentage'}</span>
+                            <span className="text-accent" dir="ltr">{mixPercent}%</span>
+                        </label>
+                        <CustomSlider min={0} max={100} step={1} value={mixPercent} onValueChange={setMixPercent} isRTL={dir === 'rtl'} />
+                        </div>
+                        )}
+                        {mixUnit === 'steps' && <KvCopyGradient colors={mixes} />}
                         <div className="grid grid-cols-1 gap-4 pt-4 border-t border-white/10">
                         {mixes.map((c, i) => (
-                            <ColorCard key={i} hex={c} />
+                            <ColorCard key={i} hex={c} space={mixEven} label={mixUnit === 'percent' ? [0, mixPercent, 100][i] + '%' : undefined} />
                         ))}
                         </div>
                     </div>
@@ -92518,13 +94209,16 @@ void main()
 
                     {/* TAB: BRIGHTNESS (Nof Go) */}
                     {activeTab === 'brightness' && (
-                    <div className="space-y-6 animate-in fade-in slide-in-from-right-4">
-                        <div>
+                    <div className="kv-cq animate-in fade-in slide-in-from-right-4">
+                        <div className="kv-two">
+                        <KvStickyColumn>
                         <label className="text-xs text-gray-500 font-bold uppercase tracking-widest mb-3 block">
                             {(t('baseColor') || "Base Color")}
                         </label>
-                        <ColorPicker color={brightBase} onChange={setBrightBase} onUse={useColorHandler} />
-                        </div>
+                        <ColorPicker space={brightSpace} onSpaceChange={setBrightSpace} color={brightBase} onChange={setBrightBase} onUse={useColorHandler} />
+                        </KvStickyColumn>
+                        <div>
+                        <div className="kv-two__side">
                         <div className="flex bg-black/50 rounded-lg border border-white/10 p-1 mb-4">
                         <button
                             onClick={() => setBrightMode('lighten')}
@@ -92547,6 +94241,8 @@ void main()
                             {(t('darkenVerb') || "Darken")}
                         </button>
                         </div>
+                        <KvUnitToggle value={brightUnit} onChange={setBrightUnit} />
+                        {brightUnit === 'steps' ? (
                         <div>
                         <label className="text-xs text-gray-500 mb-2 block flex justify-between">
                             <span>{(t('steps') || "Steps")}</span>
@@ -92561,10 +94257,23 @@ void main()
                             isRTL={dir === 'rtl'}
                         />
                         </div>
+                        ) : (
+                        <div>
+                        <label className="text-xs text-gray-500 mb-2 block flex justify-between gap-2">
+                            <span>{t('percentageNoun') || 'Percentage'}</span>
+                            <span className="text-accent" dir="ltr">{brightPercent}%</span>
+                        </label>
+                        <CustomSlider min={0} max={100} step={1} value={brightPercent} onValueChange={setBrightPercent} isRTL={dir === 'rtl'} />
+                        </div>
+                        )}
+                        {brightUnit === 'steps' && <KvCopyGradient colors={brights} />}
                         <div className="grid grid-cols-1 gap-4 pt-4 border-t border-white/10">
                         {brights.map((c, i) => (
-                            <ColorCard key={i} hex={c} />
+                            <ColorCard key={i} hex={c} space={brightSpace} label={brightUnit === 'percent' ? [0, brightPercent][i] + '%' : undefined} />
                         ))}
+                        </div>
+                        </div>
+                        </div>
                         </div>
                     </div>
                     )}
