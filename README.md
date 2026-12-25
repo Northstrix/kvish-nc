@@ -57,6 +57,8 @@ npm run build
 
 Running from the editable source (`index.html`) in development mode instead of building the production bundle still works, but omits the production loader (`kv-boot` / loader screen) and increases initial load time because JSX, Tailwind CSS, and dependencies are handled on the fly in the browser rather than pre-compiled and bundled.
 
+You might also want to remove the "nc" part of the app name once you're done removing the CC BY-NC-SA-covered code, to avoid confusion.
+
 ## Two ways to run it
 
 - **Development: `index.html`.** It is the whole app in one file. Put it in any folder (alone, nothing else needed) and open it in a browser. It needs internet for the CDN libraries and compiles in the browser, so it starts slowly by design (about 30 seconds).
@@ -126,3 +128,11 @@ Production only. The card with the app name (SVG wordmark; text in Hebrew) and e
 - Before running the app script the boot engine waits, at most 1.5 s, for the logo to be on screen: that script keeps the browser too busy to start the slide.
 - The loader leaves as soon as the app is ready. `?noAutoReveal` keeps it open until you press "Open app".
 - Files: `loader/micro.js` (language, shows the card), `loader/logo.js` (logo and slide), `loader/glass.js` (reveal), `loader/loader.css`. To add a language add one line in `loader/i18n.js`.
+
+## Powered by "Paper Shaders" badge
+
+This project uses code from [Paper Shaders](https://github.com/paper-design/shaders), licensed under the Apache License, Version 2.0 (Copyright Lost Coast Labs, Inc.).
+
+The Paper logo is the intellectual property of Lost Coast Labs, Inc. (Paper) and is displayed in the application solely for attribution to indicate the incorporation of code from the repository above.
+
+Use of the Paper logo within the application does not imply endorsement, sponsorship, or affiliation by Lost Coast Labs, Inc.
