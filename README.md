@@ -5,6 +5,15 @@ A non-commercial edition of a bit unorthodox graphic design tool.
 ![Alt Preview N1](https://github.com/Northstrix/kvish-nc/blob/main/preview-1.webp?raw=true)
 ![Alt Preview N2](https://github.com/Northstrix/kvish-nc/blob/main/preview-2.webp?raw=true)
 
+The app is fully localized into:
+
+✅ English (United States)
+✅ Hebrew (Israel)
+✅ Italian (Italy)
+✅ Spanish (Latin America)
+✅ Japanese (Japan)
+✅ German (Hochdeutsch)
+
 ## Licensing & Modifications
 
 Most of this application is distributed under the [**MIT License**](https://github.com/Northstrix/kvish-nc/blob/main/LICENSE). Exceptions apply to a substantial portion of the shaders and two post-processing effects, which fall under the **CC BY-NC-SA** license (versions 3.0 and 4.0, depending on the source work) either as original works or as adaptations and combinations incorporating code from such works.
