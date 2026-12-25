@@ -5,13 +5,20 @@ A non-commercial edition of a bit unorthodox graphic design tool.
 ![Alt Preview N1](https://github.com/Northstrix/kvish-nc/blob/main/preview-1.webp?raw=true)
 ![Alt Preview N2](https://github.com/Northstrix/kvish-nc/blob/main/preview-2.webp?raw=true)
 
+Photo by [Sepehr Samavati](https://unsplash.com/@sepehrsamavati?utm_source=unsplash&utm_medium=referral&utm_content=creditCopyText) on [Unsplash](https://unsplash.com/photos/a-close-up-of-a-flower-with-a-blurry-background-pItZQNGp8dA?utm_source=unsplash&utm_medium=referral&utm_content=creditCopyText)
+
 The app is fully localized into:
 
 ✅ English (United States)
+
 ✅ Hebrew (Israel)
+
 ✅ Italian (Italy)
+
 ✅ Spanish (Latin America)
+
 ✅ Japanese (Japan)
+
 ✅ German (Hochdeutsch)
 
 ## Licensing & Modifications
