@@ -3585,7 +3585,7 @@ function uniformToLab(uniform, out) {
   return out;
 }
 
-window.Evenlab = { VERSION, srgbToEvenlab, evenlabToSrgb, xyzToEvenlab, evenlabToXyz, fromHex, toHex, parse, labToLch, lchToLab, gamutMap, maxChroma, shades, mix, spreadColors, simulateColorBlindness, deltaE };
+window.Evenlab = { VERSION, srgbToEvenlab, evenlabToSrgb, xyzToEvenlab, evenlabToXyz, fromHex, toHex, parse, labToLch, lchToLab, labToLsh, lshToLab, gamutMap, maxChroma, shades, mix, spreadColors, simulateColorBlindness, deltaE };
 })();
 </script>
 <script type="text/babel">
@@ -27681,6 +27681,7 @@ SOFTWARE.
                 cvTextHlShaderCoverHint: "The highlight shows this shader layer cropped to cover the text box, keeping its aspect ratio. The layer can be hidden on the canvas.",
                 cvTextHlShaderShiftSecondsNoun: "Shift in Seconds",
                 cvTextHlShaderShiftHint: "The shader in this highlight runs on the main time loop. Positive values run ahead of it, negative values run behind it.",
+                mixModeEvenhsl: "EvenHSL",
             },
             he: {
                 languageName: "עברית",
@@ -32631,6 +32632,7 @@ SOFTWARE.
                 cvTextHlShaderCoverHint: "ההדגשה מציגה את שכבת השיידר הזו כשהיא חתוכה כך שתכסה את תיבת הטקסט, תוך שמירה על יחס הגובה-רוחב שלה. אפשר להסתיר את השכבה בקנבס.",
                 cvTextHlShaderShiftSecondsNoun: "היסט בשניות",
                 cvTextHlShaderShiftHint: "השיידר בהדגשה זו פועל לפי לולאת הזמן הראשית. עם ערכים חיוביים הוא מקדים אותה, ועם ערכים שליליים הוא מפגר אחריה.",
+                mixModeEvenhsl: "EvenHSL",
             },
             it: {
                 languageName: "Italiano",
@@ -37581,6 +37583,7 @@ SOFTWARE.
                 cvTextHlShaderCoverHint: "L'evidenziazione mostra questo livello shader ritagliato in modo da coprire la casella di testo, mantenendone le proporzioni. Il livello può essere nascosto sulla tela.",
                 cvTextHlShaderShiftSecondsNoun: "Sfasamento in secondi",
                 cvTextHlShaderShiftHint: "Lo shader in questa evidenziazione segue il ciclo temporale principale. I valori positivi lo portano in anticipo rispetto al ciclo, quelli negativi in ritardo.",
+                mixModeEvenhsl: "EvenHSL",
             },
             es: {
                 languageName: "Español",
@@ -42531,6 +42534,7 @@ SOFTWARE.
                 cvTextHlShaderCoverHint: "El resaltado muestra esta capa de shader recortada para cubrir el cuadro de texto, conservando su relación de aspecto. La capa se puede ocultar en el lienzo.",
                 cvTextHlShaderShiftSecondsNoun: "Desfase en segundos",
                 cvTextHlShaderShiftHint: "El shader de este resaltado se ejecuta según el bucle de tiempo principal. Los valores positivos lo adelantan respecto del bucle y los negativos lo atrasan.",
+                mixModeEvenhsl: "EvenHSL",
             },
             ja: {
                 languageName: "日本語",
@@ -47481,6 +47485,7 @@ SOFTWARE.
                 cvTextHlShaderCoverHint: "ハイライトには、このシェーダーレイヤーが縦横比を保ったまま、テキストボックス全体を覆うように切り抜いて表示されます。レイヤーはキャンバス上で非表示にできます。",
                 cvTextHlShaderShiftSecondsNoun: "オフセット（秒）",
                 cvTextHlShaderShiftHint: "このハイライト内のシェーダーは、メインのタイムループに沿って動作します。正の値ではループより先行し、負の値では遅れます。",
+                mixModeEvenhsl: "EvenHSL",
             },
             de: {
                 languageName: "Deutsch",
@@ -52431,6 +52436,7 @@ SOFTWARE.
                 cvTextHlShaderCoverHint: "Die Hervorhebung zeigt diese Shader-Ebene so zugeschnitten, dass sie das Textfeld ausfüllt, wobei ihr Seitenverhältnis erhalten bleibt. Die Ebene kann auf der Arbeitsfläche ausgeblendet werden.",
                 cvTextHlShaderShiftSecondsNoun: "Versatz in Sekunden",
                 cvTextHlShaderShiftHint: "Der Shader in dieser Hervorhebung läuft mit der Hauptzeitschleife. Positive Werte lassen ihn ihr vorauslaufen, negative Werte hinterherlaufen.",
+                mixModeEvenhsl: "EvenHSL",
             }
         };
 
@@ -53115,7 +53121,28 @@ SOFTWARE.
         const KV_PRESET_COLORS = ['#00A2FA', '#A020F0', '#2CADF6', '#6366F1', '#D946EF', '#F97316', '#FBBF24', '#A3E635', '#22C55E', '#EF4444'];
         // ---- Evenlab / EvenLCh and mode-aware color math. Stored colors are still sRGB HEX. ----
         const KvEv = window.Evenlab;
-        const kvIsEven = (m) => m === 'evenlab' || m === 'evenlch';
+        const kvIsEven = (m) => m === 'evenlab' || m === 'evenlch' || m === 'evenhsl';
+        // EvenHSL: hue, saturation as a share of the most vivid color the screen has at that lightness and hue, and Evenlab lightness
+        const kvEvHsl = (c) => { const [L, S, h] = KvEv.labToLsh(KvEv.fromHex(kvHex6(c))); return S < 0.002 ? [0, 0, L] : [h, Math.min(1, S), L]; };
+        const kvEvHslHex = (h, S, L) => KvEv.toHex(KvEv.lshToLab([L, S, h]));
+        const kvEvHslMix = (c1, c2, t, blend = (x, y) => x + (y - x) * t) => {
+            const p = kvEvHsl(c1), q = kvEvHsl(c2), h0 = p[1] ? p[0] : q[0], h1 = q[1] ? q[0] : h0, one = (v) => Math.min(1, Math.max(0, v));   // a gray takes the other hue
+            return kvEvHslHex(h0 + (((h1 - h0 + 540) % 360) - 180) * t, one(blend(p[1], q[1])), one(blend(p[2], q[2])));
+        };
+        // saturation (across) by lightness (up) at one hue: every point is a color the screen can show
+        const kvEvHslSquare = (h, flip) => {
+            const W = 64, H = 40, canvas = document.createElement('canvas'); canvas.width = W; canvas.height = H;
+            const g = canvas.getContext('2d'), image = g.createImageData(W, H);
+            for (let y = 0; y < H; y++) {
+                const L = 1 - y / (H - 1), most = KvEv.maxChroma(L, h);
+                for (let x = 0; x < W; x++) {
+                    const rgb = KvEv.evenlabToSrgb(KvEv.lchToLab([L, most * (flip ? W - 1 - x : x) / (W - 1), h])), i = (y * W + x) * 4;
+                    for (let k = 0; k < 3; k++) image.data[i + k] = Math.round(Math.min(1, Math.max(0, rgb[k])) * 255);
+                    image.data[i + 3] = 255;
+                }
+            }
+            g.putImageData(image, 0, 0); return canvas.toDataURL();
+        };
         const kvHex6 = (c) => chroma(c).hex('rgb');
         const kvEvLab = (c) => KvEv.fromHex(kvHex6(c));
         const kvEvLch = (c) => KvEv.labToLch(kvEvLab(c));
@@ -53127,7 +53154,7 @@ SOFTWARE.
             return { p, q, h0: grayP ? q[2] : p[2], dh: grayP || grayQ ? 0 : ((q[2] - p[2] + 540) % 360) - 180 };
         };
         const KV_MIX_BASIC = ['rgb', 'lch', 'lab', 'hsl'], KV_MIX_CURVES = ['log', 'parabolic', 'quadratic'];
-        const KV_MIX_IDS = [...KV_MIX_BASIC, 'evenlab', 'evenlch', ...KV_MIX_CURVES];
+        const KV_MIX_IDS = [...KV_MIX_BASIC, 'evenlab', 'evenlch', 'evenhsl', ...KV_MIX_CURVES];
         // Logarithmic, parabolic and quadratic blends of one channel on a 0..255 scale. The sign is kept, so a/b stay symmetric and grays stay gray.
         const kvBlendCurve = (mode, x, y, t, aperture) => {
             if (mode === 'quadratic') { const mid = (x + y) * aperture; return (1 - t) * (1 - t) * x + 2 * (1 - t) * t * mid + t * t * y; }
@@ -53140,6 +53167,7 @@ SOFTWARE.
         const kvBlend = (c1, c2, t, mode, aperture = 0.5, even = '') => {
             if (KV_MIX_CURVES.includes(mode)) {
                 if (even === 'evenlab') { const p = kvEvLab(c1), q = kvEvLab(c2); return kvEvLabHex(p.map((v, i) => kvBlendCurve(mode, v * 255, q[i] * 255, t, aperture) / 255)); }
+                if (even === 'evenhsl') return kvEvHslMix(c1, c2, t, (x, y) => kvBlendCurve(mode, x * 255, y * 255, t, aperture) / 255);
                 if (even === 'evenlch') {
                     const { p, q, h0, dh } = kvEvLchPair(c1, c2);
                     const L = kvBlendCurve(mode, p[0] * 255, q[0] * 255, t, aperture) / 255, C = kvBlendCurve(mode, p[1] * 510, q[1] * 510, t, aperture) / 510;
@@ -53149,6 +53177,7 @@ SOFTWARE.
                 const [r, g, b] = p.map((v, i) => Math.min(255, Math.max(0, kvBlendCurve(mode, v, q[i], t, aperture))));
                 return chroma.rgb(r, g, b).hex('rgb');
             }
+            if (mode === 'evenhsl') return kvEvHslMix(c1, c2, t);
             if (mode === 'evenlab') return kvEvLabHex(KvEv.mix(kvEvLab(c1), kvEvLab(c2), t));
             if (mode === 'evenlch') { const { p, q, h0, dh } = kvEvLchPair(c1, c2); return kvEvLchHex(p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t, h0 + dh * t); }
             return chroma.scale([c1, c2]).mode(mode)(t).hex('rgb');
@@ -53162,6 +53191,7 @@ SOFTWARE.
         // Hue rotation inside the color mode of the picker ('' / hex / rgb have no hue of their own and use HSL)
         const kvRotate = (space, hex, degrees) => {
             const turn = (h) => ((((Number.isFinite(h) ? h : 0) + degrees) % 360) + 360) % 360;
+            if (space === 'evenhsl') { const [h, S, L] = kvEvHsl(hex); return kvEvHslHex(turn(h), S, L); }
             if (kvIsEven(space)) { const [L, C, h] = kvEvLch(hex); return kvEvLchHex(L, C, turn(h)); }
             if (space === 'hsv') { const [h, s, v] = chroma(hex).hsv(); return chroma.hsv(turn(h), s || 0, v).hex(); }
             if (space === 'oklch' || space === 'oklab') { const [L, C, h] = chroma(hex).oklch(); return kvOkHex(L, C || 0, turn(h)); }
@@ -53191,6 +53221,7 @@ SOFTWARE.
                 const lab = kvEvLab(own), { levels, at } = kvLevels(lab[0]);
                 return KvEv.shades(lab, levels).map((x, i) => (i === at ? own : KvEv.toHex(x)));
             }
+            if (space === 'evenhsl') { const [h, S, L] = kvEvHsl(own); return ramp(L, v => kvEvHslHex(h, S, v)); }
             if (space === 'evenlab') { const lab = kvEvLab(own); return ramp(lab[0], v => { const { end, t } = towards(lab, v); return kvEvLabHex(KvEv.mix(lab, [end, 0, 0], t)); }); }
             if (space === 'oklch') { const [L, C, h] = c.oklch(); return ramp(L, v => kvOkHex(v, C || 0, h || 0)); }
             if (space === 'oklab') { const lab = c.oklab(); return ramp(lab[0], v => { const { end, t } = towards(lab, v); return chroma.oklab(v, lab[1] * (1 - t), lab[2] * (1 - t)).hex(); }); }
@@ -53459,9 +53490,10 @@ SOFTWARE.
             oklab: { name: 'OKLab', ch: [['lightness', 0, 100], ['greenRed', -0.5, 0.5], ['blueYellow', -0.5, 0.5]] },
             evenlab: { name: 'EvenLab', ch: [['lightness', 0, 100], ['greenRed', -0.5, 0.5], ['blueYellow', -0.5, 0.5]] },
             evenlch: { name: 'EvenLCH', ch: [['lightness', 0, 100], ['chroma', 0, 0.5], ['hue', 0, 360]] },
+            evenhsl: { name: 'EvenHSL', ch: [['hue', 0, 360], ['saturation', 0, 100], ['lightness', 0, 100]] },
             cmyk: { name: 'CMYK', ch: [['cyan', 0, 100], ['magenta', 0, 100], ['yellow', 0, 100], ['black', 0, 100]] },
         };
-        const KV_CM_ORDER = ['hex', 'rgb', 'hsl', 'hsv', 'oklch', 'oklab', 'evenlab', 'evenlch', 'cmyk'];
+        const KV_CM_ORDER = ['hex', 'rgb', 'hsl', 'hsv', 'oklch', 'oklab', 'evenlab', 'evenlch', 'evenhsl', 'cmyk'];
         // The color picker is the one place that keeps its own per-language names: every channel has a long, a medium and a short name (L, M, S; '|' separates the 14 channels in the order of KV_CM_IDS).
         // The picker shows the longest naming that fits above its fields. Every other text of the app keeps t('key') || 'English'.
         const KV_CM_TXT = {
@@ -53497,7 +53529,7 @@ SOFTWARE.
         // The picker picks the first of these that satisfies the rule: all fields in one row with the long names; the compact two-row layout with the long names (HSL / HSV: [Hue Saturation] [Lightness / Value];
         // OKLCH / OKLab: [Lightness] [Chroma Hue / Green-Red Blue-Yellow]; CMYK 2 x 2); one row with the medium names; one row with the short names. RGB is never split in two rows: one row, or one field per row.
         // Fields are never narrower than 52px. The picker's color-pick button is a column of its own and takes the height of all the rows.
-        const KV_CM_LAYOUTS = { rgb: [[3], [1, 1, 1]], hsl: [[3], [2, 1]], hsv: [[3], [2, 1]], oklch: [[3], [1, 2]], oklab: [[3], [1, 2]], cmyk: [[4], [2, 2]], evenlab: [[3], [1, 2]], evenlch: [[3], [1, 2]] };
+        const KV_CM_LAYOUTS = { evenhsl: [[3], [2, 1]], rgb: [[3], [1, 1, 1]], hsl: [[3], [2, 1]], hsv: [[3], [2, 1]], oklch: [[3], [1, 2]], oklab: [[3], [1, 2]], cmyk: [[4], [2, 2]], evenlab: [[3], [1, 2]], evenlch: [[3], [1, 2]] };
         const KV_CM_RATIO = 0.27, KV_CM_GAP = 8, KV_CM_MINW = 52;
         const kvCmWidths = (rows, fieldsW) => {
             const cols = Math.max.apply(null, rows), colW = (fieldsW - KV_CM_GAP * (cols - 1)) / cols, out = [];
@@ -53523,6 +53555,7 @@ SOFTWARE.
                 if (mode === 'oklab') { const [l, a, b] = c.oklab(); return [kvCmRound(n(l) * 100, 1), kvCmRound(n(a), 3), kvCmRound(n(b), 3)]; }
                 if (mode === 'evenlab') { const [l, a, b] = kvEvLab(hex); return [kvCmRound(l * 100, 1), kvCmRound(a, 3), kvCmRound(b, 3)]; }
                 if (mode === 'evenlch') { const [l, ch, h] = kvEvLch(hex); return [kvCmRound(l * 100, 1), kvCmRound(ch, 3), kvCmRound(ch < 0.001 ? 0 : h, 1)]; }
+                if (mode === 'evenhsl') { const [h, S, l] = kvEvHsl(hex); return [kvCmRound(h, 1), kvCmRound(S * 100, 1), kvCmRound(l * 100, 1)]; }
                 if (mode === 'cmyk') return c.cmyk().map(v => kvCmRound(n(v) * 100, 0));
             } catch (err) { /* fall through */ }
             return [];
@@ -53545,6 +53578,7 @@ SOFTWARE.
                 else if (mode === 'oklab') c = chroma.oklab(v[0] / 100, v[1], v[2]);
                 else if (mode === 'evenlab') c = chroma(kvEvLabHex([v[0] / 100, v[1], v[2]]));
                 else if (mode === 'evenlch') c = chroma(kvEvLchHex(v[0] / 100, v[1], v[2]));
+                else if (mode === 'evenhsl') c = chroma(kvEvHslHex(v[0], v[1] / 100, v[2] / 100));
                 else if (mode === 'cmyk') c = chroma.cmyk(v[0] / 100, v[1] / 100, v[2] / 100, v[3] / 100);
                 return c ? c.hex('rgb') : null;
             } catch (err) { return null; }
@@ -53686,10 +53720,15 @@ SOFTWARE.
                 const y = Math.max(0, Math.min(1 - (e.clientY - rect.top) / Math.max(1, rect.height), 1));
                 const newSat = isRTL ? (1 - x) * 100 : x * 100;
                 const newBright = y * 100;
+                const a = mode === 'evenhsl' ? evenAnchor.current : null;
+                if (a) {
+                    a.S = newSat / 100; a.L = newBright / 100; a.out = kvEvHslHex(a.h, a.S, a.L); a.C = kvEvLch(a.out)[1];
+                    setEvenTick(n => n + 1); onChange(a.out); return;
+                }
                 setSat(newSat);
                 setBright(newBright);
                 updateColor(hue, newSat, newBright);
-            }, [updateColor, hue, isRTL]);
+            }, [updateColor, hue, isRTL, mode, onChange]);
             // Pointer events (mouse, touch, pen) with capture: dragging past the box clamps to its very edges, so the extremes of the
             // spectrum can always be chosen, and the thumb is drawn outside a clipped box so it stays fully visible there.
             const handleAreaMouseDown = React.useCallback((e) => {
@@ -53716,15 +53755,19 @@ SOFTWARE.
                 const hx = chroma(effColor).hex('rgb');
                 if (!evenAnchor.current || evenAnchor.current.out !== hx) {
                     const [L, C, h] = kvEvLch(hx);
-                    evenAnchor.current = { L, C, h: C < 0.001 ? 0 : h, out: hx };
+                    evenAnchor.current = { L, C, h: C < 0.001 ? 0 : h, S: kvEvHsl(hx)[1], out: hx };
                 }
                 even = evenAnchor.current;
             }
             const trackL = even ? Math.round(even.L * 100) / 100 : 0, trackC = even ? Math.round(Math.max(even.C, 0.08) * 100) / 100 : 0;
             const evenTrack = React.useMemo(() => (trackC ? Array.from({ length: 13 }, (_, i) => kvEvLchHex(trackL, trackC, i * 30)).join(', ') : ''), [trackL, trackC]);
+            const hslHue = mode === 'evenhsl' && even ? Math.round(even.h) : null;
+            const hslSquare = React.useMemo(() => (hslHue === null ? '' : kvEvHslSquare(hslHue, isRTL)), [hslHue, isRTL]);
+            const thumbS = hslSquare ? even.S * 100 : sat, thumbL = hslSquare ? even.L * 100 : bright;
             const handleEvenHue = (e) => {
                 even.h = Number(e.target.value);
-                even.out = kvEvLchHex(even.L, even.C, even.h);
+                if (mode === 'evenhsl') { even.out = kvEvHslHex(even.h, even.S, even.L); even.C = kvEvLch(even.out)[1]; }
+                else { even.out = kvEvLchHex(even.L, even.C, even.h); even.S = kvEvHsl(even.out)[1]; }
                 setEvenTick(n => n + 1);
                 onChange(even.out);
             };
@@ -53748,8 +53791,8 @@ SOFTWARE.
             return (
                 <div className="glass-panel rounded-squircle p-4 flex flex-col gap-4 w-full min-w-[300px]">
                     <div className={'flex flex-col gap-4 ' + (linkedSlot ? 'grayscale opacity-50 pointer-events-none select-none' : '')} aria-disabled={!!linkedSlot}>
-                    <div ref={containerRef} onPointerDown={clear ? undefined : handleAreaMouseDown} onPointerMove={handleAreaMove} onPointerUp={handleAreaUp} onPointerCancel={handleAreaUp} aria-disabled={clear} className={'relative w-full h-32 rounded-lg ' + (clear ? 'grayscale opacity-40 pointer-events-none select-none' : 'cursor-crosshair')} style={{ background: isRTL ? `linear-gradient(to left, #fff, hsl(${hue}, 100%, 50%)), linear-gradient(to top, #000, transparent)` : `linear-gradient(to right, #fff, hsl(${hue}, 100%, 50%)), linear-gradient(to top, #000, transparent)`, backgroundBlendMode: 'multiply', touchAction: 'none', outline: '1px solid var(--kv-border-2, #2a2a2a)', outlineOffset: -1 }}>
-                        <div className="absolute rounded-full border-2 border-white pointer-events-none transform -translate-x-1/2 -translate-y-1/2" style={{ width: 16, height: 16, boxSizing: 'border-box', left: isRTL ? `${100 - sat}%` : `${sat}%`, top: `${100 - bright}%`, boxShadow: '0 0 0 1px rgba(0,0,0,.5), 0 1px 5px 1px rgba(0,0,0,.45)' }} />
+                    <div ref={containerRef} onPointerDown={clear ? undefined : handleAreaMouseDown} onPointerMove={handleAreaMove} onPointerUp={handleAreaUp} onPointerCancel={handleAreaUp} aria-disabled={clear} className={'relative w-full h-32 rounded-lg ' + (clear ? 'grayscale opacity-40 pointer-events-none select-none' : 'cursor-crosshair')} style={{ background: hslSquare ? `url(${hslSquare}) center / 100% 100%` : isRTL ? `linear-gradient(to left, #fff, hsl(${hue}, 100%, 50%)), linear-gradient(to top, #000, transparent)` : `linear-gradient(to right, #fff, hsl(${hue}, 100%, 50%)), linear-gradient(to top, #000, transparent)`, backgroundBlendMode: hslSquare ? 'normal' : 'multiply', touchAction: 'none', outline: '1px solid var(--kv-border-2, #2a2a2a)', outlineOffset: -1 }}>
+                        <div className="absolute rounded-full border-2 border-white pointer-events-none transform -translate-x-1/2 -translate-y-1/2" style={{ width: 16, height: 16, boxSizing: 'border-box', left: isRTL ? `${100 - thumbS}%` : `${thumbS}%`, top: `${100 - thumbL}%`, boxShadow: '0 0 0 1px rgba(0,0,0,.5), 0 1px 5px 1px rgba(0,0,0,.45)' }} />
                     </div>
                     <input type="range" min="0" max="360" step="1" value={even ? Math.round(even.h) : displayedHue} onChange={even ? handleEvenHue : handleHueChange} disabled={clear} tabIndex={clear ? -1 : 0} className={'w-full h-3 rounded-lg appearance-none ' + (clear ? 'grayscale opacity-40 pointer-events-none' : 'cursor-pointer')} style={{ background: even ? `linear-gradient(to ${isRTL ? 'left' : 'right'}, ${evenTrack})` : isRTL ? 'linear-gradient(to left, red, yellow, lime, cyan, blue, magenta, red)' : 'linear-gradient(to left, red, magenta, blue, cyan, lime, yellow, red)' }} />
                     {typeof onAlphaChange === 'function' && <ShaderSlider label={t(alphaLabel) || 'Background Alpha'} value={Number.isFinite(Number(alpha)) ? Math.max(0, Math.min(1, Number(alpha))) : 1} min={0} max={1} step={0.01} update={v => onAlphaChange(Math.round(Math.max(0, Math.min(1, Number(v))) * 100) / 100)} dir={dir} />}
@@ -89572,7 +89615,7 @@ void main()
             const [brightSpace, setBrightSpace] = useState('');
             const [brightUnit, setBrightUnit] = useState('steps');
             const [brightPercent, setBrightPercent] = useState(50);
-            const mixEven = mixSpaces.includes('evenlch') ? 'evenlch' : (mixSpaces.includes('evenlab') ? 'evenlab' : '');
+            const mixEven = mixSpaces.includes('evenhsl') ? 'evenhsl' : mixSpaces.includes('evenlch') ? 'evenlch' : (mixSpaces.includes('evenlab') ? 'evenlab' : '');
             // Picking Evenlab / EvenLCh in either picker switches Mix Mode to it (and back when neither uses it). Curve modes stay and work in that space.
             const setMixSpace = (i, m) => {
                 const next = [...mixSpaces]; next[i] = m; setMixSpaces(next);
@@ -94283,7 +94326,7 @@ void main()
 </div>
                         <StaticSelect
                         label={t('mixMode') || "Mix Mode"}
-                        options={[{ value: 'rgb', label: t('chromaModeRgb') || "RGB" }, { value: 'lch', label: t('mixModeLch') || "LCH" }, { value: 'lab', label: t('mixModeLab') || "Lab" }, { value: 'hsl', label: t('mixModeHsl') || "HSL" }, { value: 'evenlab', label: t('mixModeEvenlab') || "Evenlab" }, { value: 'evenlch', label: t('mixModeEvenlch') || "EvenLCh" }, { value: 'log', label: t('logarithmicAdjective') || "Logarithmic" }, { value: 'parabolic', label: t('parabolicAdjective') || "Parabolic" }, { value: 'quadratic', label: t('quadraticAdjective') || "Quadratic" }]}
+                        options={[{ value: 'rgb', label: t('chromaModeRgb') || "RGB" }, { value: 'lch', label: t('mixModeLch') || "LCH" }, { value: 'lab', label: t('mixModeLab') || "Lab" }, { value: 'hsl', label: t('mixModeHsl') || "HSL" }, { value: 'evenlab', label: t('mixModeEvenlab') || "Evenlab" }, { value: 'evenlch', label: t('mixModeEvenlch') || "EvenLCh" }, { value: 'evenhsl', label: t('mixModeEvenhsl') || "EvenHSL" }, { value: 'log', label: t('logarithmicAdjective') || "Logarithmic" }, { value: 'parabolic', label: t('parabolicAdjective') || "Parabolic" }, { value: 'quadratic', label: t('quadraticAdjective') || "Quadratic" }]}
                         selectedValue={mixMode}
                         onChange={setMixMode}
                         />
