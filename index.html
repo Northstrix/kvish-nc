@@ -511,6 +511,14 @@
         input[type=range]::-webkit-slider-runnable-track {
             width: 100%; height: 4px; cursor: pointer; background: #333; border-radius: 2px;
         }
+        /* The color picker's hue bar is its own track: no gray line across the colors */
+        input[type=range].kv-hue-range::-webkit-slider-runnable-track { background: transparent; }
+        input[type=range].kv-hue-range::-moz-range-track { background: transparent; border: none; }
+        /* On a dark hue bar the line comes back, inside the bar: the 4px gap of its top and bottom also at both ends, so its
+           2px round ends share their centers with the bar's 6px ones (6 - 4 = 2) */
+        input[type=range].kv-hue-dim { --kv-cap: radial-gradient(closest-side, #333 calc(100% - .5px), transparent); --kv-stripe: var(--kv-cap) left 4px center / 4px 4px no-repeat, var(--kv-cap) right 4px center / 4px 4px no-repeat, linear-gradient(#333, #333) center / calc(100% - 12px) 4px no-repeat; }
+        input[type=range].kv-hue-range.kv-hue-dim::-webkit-slider-runnable-track { background: var(--kv-stripe); }
+        input[type=range].kv-hue-range.kv-hue-dim::-moz-range-track { height: 4px; background: var(--kv-stripe); }
 
         /* Keep the on-screen stroke weight of larger toolbox icons equal to the 15px element icons */
         .kv-tool-btn svg { --kv-sw: calc(2 * 15 / var(--kv-icon-size, 15)); stroke-width: var(--kv-sw); }
@@ -53794,7 +53802,7 @@ SOFTWARE.
                     <div ref={containerRef} onPointerDown={clear ? undefined : handleAreaMouseDown} onPointerMove={handleAreaMove} onPointerUp={handleAreaUp} onPointerCancel={handleAreaUp} aria-disabled={clear} className={'relative w-full h-32 rounded-lg ' + (clear ? 'grayscale opacity-40 pointer-events-none select-none' : 'cursor-crosshair')} style={{ background: hslSquare ? `url(${hslSquare}) center / 100% 100%` : isRTL ? `linear-gradient(to left, #fff, hsl(${hue}, 100%, 50%)), linear-gradient(to top, #000, transparent)` : `linear-gradient(to right, #fff, hsl(${hue}, 100%, 50%)), linear-gradient(to top, #000, transparent)`, backgroundBlendMode: hslSquare ? 'normal' : 'multiply', touchAction: 'none', outline: '1px solid var(--kv-border-2, #2a2a2a)', outlineOffset: -1 }}>
                         <div className="absolute rounded-full border-2 border-white pointer-events-none transform -translate-x-1/2 -translate-y-1/2" style={{ width: 16, height: 16, boxSizing: 'border-box', left: isRTL ? `${100 - thumbS}%` : `${thumbS}%`, top: `${100 - thumbL}%`, boxShadow: '0 0 0 1px rgba(0,0,0,.5), 0 1px 5px 1px rgba(0,0,0,.45)' }} />
                     </div>
-                    <input type="range" min="0" max="360" step="1" value={even ? Math.round(even.h) : displayedHue} onChange={even ? handleEvenHue : handleHueChange} disabled={clear} tabIndex={clear ? -1 : 0} className={'w-full h-3 rounded-lg appearance-none ' + (clear ? 'grayscale opacity-40 pointer-events-none' : 'cursor-pointer')} style={{ background: even ? `linear-gradient(to ${isRTL ? 'left' : 'right'}, ${evenTrack})` : isRTL ? 'linear-gradient(to left, red, yellow, lime, cyan, blue, magenta, red)' : 'linear-gradient(to left, red, magenta, blue, cyan, lime, yellow, red)' }} />
+                    <input type="range" min="0" max="360" step="1" value={even ? Math.round(even.h) : displayedHue} onChange={even ? handleEvenHue : handleHueChange} disabled={clear} tabIndex={clear ? -1 : 0} className={'kv-hue-range ' + (even && trackL < 0.35 ? 'kv-hue-dim ' : '') + 'w-full h-3 rounded-lg appearance-none ' + (clear ? 'grayscale opacity-40 pointer-events-none' : 'cursor-pointer')} style={{ background: even ? `linear-gradient(to ${isRTL ? 'left' : 'right'}, ${evenTrack})` : isRTL ? 'linear-gradient(to left, red, yellow, lime, cyan, blue, magenta, red)' : 'linear-gradient(to left, red, magenta, blue, cyan, lime, yellow, red)' }} />
                     {typeof onAlphaChange === 'function' && <ShaderSlider label={t(alphaLabel) || 'Background Alpha'} value={Number.isFinite(Number(alpha)) ? Math.max(0, Math.min(1, Number(alpha))) : 1} min={0} max={1} step={0.01} update={v => onAlphaChange(Math.round(Math.max(0, Math.min(1, Number(v))) * 100) / 100)} dir={dir} />}
                     <div style={{ direction: dir }}><KvModeSelect value={mode} onChange={pickMode} options={modeOptions} label={kvCmModeLabel(language)} /></div>
                     <div className="flex items-stretch gap-2" style={{ direction: dir }}>
