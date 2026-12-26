@@ -207,7 +207,7 @@ void main() {
   bg = mix(bg, haloCol, clamp(uHalo * (0.30 * exp(-outside / (0.025 * uPlateScale)) + 0.07 * exp(-outside / (0.12 * uPlateScale))), 0.0, 1.0) * step(0.0, sd));
 
   vec3 col = bg;
-  float soft = px + uBlur * 0.8 + 0.06 * uDissolve * (1.0 - uKeep) * uPlateScale;
+  float soft = px + uBlur * 0.8;
   if (sd < soft) {
     // Lighting surface: a superellipse quarter, flat toward the face and steep at the rim.
     float y1 = 1.0 - x;
@@ -287,7 +287,7 @@ void main() {
     vec3 rim = rimCol * fres * (0.35 + 0.65 * max(side, -side * 0.8)) * uRim * 0.65;
     vec3 Hv = normalize(normalize(vec3(-0.45, 0.6, 0.66)) + vec3(0.0, 0.0, 1.0));
     float spc = pow(max(dot(Nl, Hv), 0.0), 140.0) * 0.8 * smoothstep(0.0, 0.25, y1);
-    vec3 darkGlass = trans * (1.0 - 0.25 * fres) + (rim + vec3(spc)) * lit;
+    vec3 darkGlass = trans * (1.0 - 0.25 * fres * glassAmt) + (rim + vec3(spc)) * lit;
     darkGlass = mix(darkGlass, rimCol, uDrop * 0.4 * uSpec * (1.0 - smoothstep(0.0, 0.1 * uPlateScale, s)));
     vec3 glass = mix(darkGlass, lightGlass, uLightGlass);
 
@@ -405,10 +405,13 @@ void main() {
     var exit = spring(T - tx, 0.95, 1), release = spring(T - tx - 0.05, 0.65, 1), dome = 0.15 * P.bulge * (1 - smooth(0.4, 0.95, grow));
     var view = (1 + (P.startZoom - 1) * (1 - zoomIn)) * (1 - 0.045 * settle) * mix(1, P.finalScale, exit) * (1 - 0.06 * outro);
     var bandW = mix(P.bevelWidth, Math.max(P.bevelWidth, 0.4), drop);
-    var plateScale = mix(P.startSize, 1, grow) * (1 + drift) * (1 + 0.14 * release * (1 - keep)) * (1 - keep * (0.03 * release + 0.06 * outro));
+    // Letting go: the glass settles onto the logo's own outline and turns flat first, and only then fades. (The logo is a solid tile: a glass that is
+    // still bigger than it, or still bending, would draw it a second time round its edge while fading = four thick grey stripes.)
+    var land = smooth(tx, tx + 0.6, T);
+    var plateScale = mix(mix(P.startSize, 1, grow) * (1 + drift), P.logoScale * view, land) * (1 - keep * (0.03 * release + 0.06 * outro));
     return {
-      uPlateScale: plateScale, uShapeN: mix(2, P.corner, morph), uCornerN: P.corner, uOptics: 1 - smooth(0.55, 1, release),
-      uPlateAlpha: keep ? appear * (1 - outro) : appear * (1 - smooth(0.45, 1, release)),
+      uPlateScale: plateScale, uShapeN: mix(2, P.corner, morph), uCornerN: P.corner, uOptics: 1 - land,
+      uPlateAlpha: keep ? appear * (1 - outro) : appear * (1 - smooth(tx + 0.6, tx + 0.85, T)),
       uLogoHalf: P.logoScale * view, uLogoOff: [P.logoOffset[0] * view, P.logoOffset[1] * view], uKeep: keep, uSheen: P.sheen,
       uSweep: mix(-1.6, 1.6, smoother(0.9, tx - 0.1, T)), uLightAng: P.lightTurn * smoother(0.4, tx + 0.4, T),
       uBold: P.swell * 0.03 * (1 - zoomIn), uBlur: P.focus * 0.05 * (1 - smooth(0.3, 0.95, grow)) + 0.03 * outro, uFrost: P.focus * (1 - smooth(0.5, 0.95, grow)),
@@ -419,7 +422,7 @@ void main() {
       uRipA: P.ripple * smooth(tl, tl + 0.06, T) * Math.exp(-Math.max(0, T - tl) / 0.6), uBare: (1 - keep) * smooth(tx - 0.25, tx, T) * (1 - outro),
       uReach: bandW * plateScale, uCornerPull: P.cornerPull, uStreak: P.edgeSmear, uWiden: P.cornerWidth, uSlab: 0.3 * P.opticalDepth, uEtaSpread: 0.06,
       uFocus: P.cornerFocus, uFocusK: 1.0, uFocusSplit: 0.056 * P.colorBleed, uRimLine: 0.09, uCornerOn: smooth(0.35, 1, morph), uGlow: 0.012 * P.colorBleed,
-      uFaceDisp: 0.012 * P.dispersion, uVivid: 0.85, uDissolve: release, uDisp: P.dispersion, uDouble: P.doubleBevel, uBevelW: bandW * (1 - release), uSpec: P.specular,
+      uFaceDisp: 0.012 * P.dispersion, uVivid: 0.85, uDissolve: land, uDisp: P.dispersion, uDouble: P.doubleBevel, uBevelW: bandW * (1 - land), uSpec: P.specular,
       uIconPlate: P.iconPlate ? 1 : 0, uUseColor: P.originalColors ? 1 : 0, uLightScene: lum(BG) > 0.5 ? 1 : 0, uLightGlass: lum(P.iconPlate ? PLATE : BG) > 0.5 ? 1 : 0,
       uBg: BG, uPlateCol: PLATE, uLogoCol: INK
     };
